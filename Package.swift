@@ -9,7 +9,6 @@ let package = Package(
     ],
     dependencies: [
         .package(path: "../AOXFoundationKit"),
-        .package(path: "../AOXNetworkKit"),
         .package(url: "https://github.com/SnapKit/SnapKit.git", from: "5.7.0"),
         .package(url: "https://github.com/ReactiveX/RxSwift.git", from: "6.7.0"),
     ],
@@ -18,7 +17,6 @@ let package = Package(
             name: "AOXPlayer",
             dependencies: [
                 "AOXFoundationKit",
-                "AOXNetworkKit",
                 "SnapKit",
                 .product(name: "RxSwift", package: "RxSwift"),
                 .product(name: "RxCocoa", package: "RxSwift"),

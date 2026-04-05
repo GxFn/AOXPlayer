@@ -2,7 +2,6 @@ import AVFoundation
 import UniformTypeIdentifiers
 import OSLog
 import AOXFoundationKit
-import AOXNetworkKit
 
 // MARK: - Video Resource Loader
 
@@ -13,6 +12,11 @@ import AOXNetworkKit
 /// - 通过 AVAssetResourceLoaderDelegate 代理请求，注入 Referer 和 User-Agent
 final class VideoResourceLoader: NSObject {
 
+    // MARK: - Types
+
+    /// URLSession 工厂闭包，允许外部注入（如通过 SessionPool）
+    typealias SessionFactory = (_ delegate: URLSessionDelegate, _ queue: OperationQueue) -> URLSession
+
     // MARK: - Constants
 
     static let customScheme = "bdvideo"
@@ -21,6 +25,19 @@ final class VideoResourceLoader: NSObject {
         "Referer": "https://www.bilibili.com/",
         "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
     ]
+
+    /// 默认媒体 Session 配置（匹配原 SessionPool.media 参数）
+    private static func makeDefaultSession(delegate: URLSessionDelegate, queue: OperationQueue) -> URLSession {
+        let config = URLSessionConfiguration.default
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 1800
+        config.httpMaximumConnectionsPerHost = 2
+        config.networkServiceType = .responsiveAV
+        config.waitsForConnectivity = false
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.urlCache = nil
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
+    }
 
     // MARK: - Properties
 
@@ -47,14 +64,15 @@ final class VideoResourceLoader: NSObject {
     // MARK: - Init
 
     init(headers: [String: String] = VideoResourceLoader.bilibiliHeaders,
-         sessionPool: SessionPool = .shared) {
+         sessionFactory: SessionFactory? = nil) {
         self.headers = headers
         super.init()
 
         let opQueue = OperationQueue()
         opQueue.underlyingQueue = delegateQueue
         opQueue.maxConcurrentOperationCount = 1
-        session = sessionPool.makeDelegateSession(config: .media, delegate: self, queue: opQueue)
+        let factory = sessionFactory ?? Self.makeDefaultSession
+        session = factory(self, opQueue)
     }
 
     // MARK: - URL Conversion
