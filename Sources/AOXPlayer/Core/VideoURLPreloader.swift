@@ -63,7 +63,7 @@ public final class VideoURLPreloader: @unchecked Sendable {
         }
 
         guard let fetcher else {
-            Logger.preloader.warning("PlayURLFetching 未注入，跳过预加载")
+            PlayerLogger.preloader.warning("PlayURLFetching 未注入，跳过预加载")
             cacheQueue.async { [weak self] in self?.loadingSet.remove(videoId) }
             return
         }
@@ -77,13 +77,13 @@ public final class VideoURLPreloader: @unchecked Sendable {
                         self.loadingSet.remove(videoId)
                         self.evictIfNeeded()
                     }
-                    Logger.preloader.debug("预加载成功: \(videoId)")
+                    PlayerLogger.preloader.debug("预加载成功: \(videoId)")
                 } else {
                     self.cacheQueue.async { self.loadingSet.remove(videoId) }
                 }
             } catch {
                 self.cacheQueue.async { self.loadingSet.remove(videoId) }
-                Logger.preloader.error("预加载失败: \(videoId) - \(error.localizedDescription)")
+                PlayerLogger.preloader.error("预加载失败: \(videoId) - \(error.localizedDescription)")
             }
         }
     }

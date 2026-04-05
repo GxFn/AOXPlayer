@@ -39,7 +39,7 @@ public final class VideoCacheManager: @unchecked Sendable {
                 let data = handle.readData(ofLength: length)
                 if !data.isEmpty { result = data }
             } catch {
-                Logger.videoCache.error("读取缓存失败: \(error.localizedDescription)")
+                PlayerLogger.videoCache.error("读取缓存失败: \(error.localizedDescription)")
             }
         }
         return result
@@ -54,7 +54,7 @@ public final class VideoCacheManager: @unchecked Sendable {
                 fileManager.createFile(atPath: path, contents: nil)
             }
             guard let handle = FileHandle(forWritingAtPath: path) else {
-                Logger.videoCache.warning("无法打开文件句柄: \(path)")
+                PlayerLogger.videoCache.warning("无法打开文件句柄: \(path)")
                 return
             }
             defer { try? handle.close() }
@@ -63,7 +63,7 @@ public final class VideoCacheManager: @unchecked Sendable {
                 handle.write(data)
                 try handle.synchronize()
             } catch {
-                Logger.videoCache.error("写入缓存失败: \(error.localizedDescription)")
+                PlayerLogger.videoCache.error("写入缓存失败: \(error.localizedDescription)")
             }
         }
     }
@@ -111,7 +111,7 @@ public final class VideoCacheManager: @unchecked Sendable {
                     try? fileManager.removeItem(at: fileURL)
                 }
             }
-            Logger.videoCache.info("已清除所有缓存")
+            PlayerLogger.videoCache.info("已清除所有缓存")
         }
     }
 

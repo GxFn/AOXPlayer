@@ -1,8 +1,10 @@
 import OSLog
 
-extension Logger {
+enum PlayerLogger {
     private static let subsystem = Bundle.main.bundleIdentifier ?? "com.bilidili"
 
-    /// 资源加载（VideoResourceLoader 使用）
     static let resourceLoader = Logger(subsystem: subsystem, category: "ResourceLoader")
+    static let player = Logger(subsystem: subsystem, category: "Player")
+    static let videoCache = Logger(subsystem: subsystem, category: "VideoCache")
+    static let preloader = Logger(subsystem: subsystem, category: "Preloader")
 }

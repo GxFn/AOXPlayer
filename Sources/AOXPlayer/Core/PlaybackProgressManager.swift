@@ -44,7 +44,7 @@ public final class PlaybackProgressManager: @unchecked Sendable {
         // progress > 0 && < 0.99 && currentTime > 5s && duration > 0
         guard progress > 0, progress < 0.99, currentTime > 5.0, duration > 0 else { return }
 
-        Logger.player.debug("save \(videoId): time=\(currentTime, format: .fixed(precision: 1))s, progress=\(progress, format: .fixed(precision: 2))")
+        PlayerLogger.player.debug("save \(videoId): time=\(currentTime, format: .fixed(precision: 1))s, progress=\(progress, format: .fixed(precision: 2))")
 
         queue.async(flags: .barrier) { [weak self] in
             guard let self else { return }

@@ -121,7 +121,7 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
     ) -> Bool {
         guard let requestURL = loadingRequest.request.url,
               let originalURL = Self.originalURL(from: requestURL) else {
-            Logger.resourceLoader.warning("无法解析 URL")
+            PlayerLogger.resourceLoader.warning("无法解析 URL")
             return false
         }
 
@@ -158,7 +158,7 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
         }
 
         if let count = mergedCount {
-            Logger.resourceLoader.debug("合并请求: \(rangeKey.suffix(40)), 当前组内 \(count) 个")
+            PlayerLogger.resourceLoader.debug("合并请求: \(rangeKey.suffix(40)), 当前组内 \(count) 个")
             return true
         }
 
@@ -286,7 +286,7 @@ extension VideoResourceLoader: URLSessionDataDelegate {
         }
 
         if let error {
-            Logger.resourceLoader.error("请求失败: \(error.localizedDescription)")
+            PlayerLogger.resourceLoader.error("请求失败: \(error.localizedDescription)")
         }
     }
 }

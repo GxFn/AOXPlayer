@@ -234,7 +234,7 @@ public final class VideoPlayerView: UIView {
         // 播放完成时清除续播记录（已看完）
         if let videoId = currentVideoId, !videoId.isEmpty {
             PlaybackProgressManager.shared.clearProgress(for: videoId)
-            Logger.player.info("播放完成，清除续播记录: \(videoId)")
+            PlayerLogger.player.info("播放完成，清除续播记录: \(videoId)")
         }
     }
 
@@ -289,7 +289,7 @@ public final class VideoPlayerView: UIView {
                         let seekTime = CMTime(seconds: self.pendingSeekTime, preferredTimescale: 600)
                         // 宽松容差（±0.5s）加速关键帧定位
                         let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
-                        Logger.player.debug("续播 seek to \(self.pendingSeekTime, format: .fixed(precision: 1))s")
+                        PlayerLogger.player.debug("续播 seek to \(self.pendingSeekTime, format: .fixed(precision: 1))s")
                         self.player?.seek(to: seekTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
                             guard let self, self.shouldAutoPlay else { return }
                             self.play()
