@@ -8,9 +8,14 @@ import AOXFoundationKit
 
 // MARK: - Video Player View
 
-/// 视频播放器视图，封装 AVPlayer（对应 BiliDemo 的 BDVideoPlayerView + BDVideoPlayerController）
+/// 视频播放器视图，封装 AVPlayer
 /// 特性：自动播放、缓冲优化、Referer/UA Header 注入、重试逻辑
 public final class VideoPlayerView: UIView {
+
+    // MARK: - Configuration
+
+    /// 自定义 HTTP Header，宿主 App 可在启动时设置（如 CDN 所需的 Referer / User-Agent）
+    public nonisolated(unsafe) static var customHeaders: [String: String] = [:]
 
     // MARK: - Properties
 
@@ -47,7 +52,7 @@ public final class VideoPlayerView: UIView {
     /// 自动播放开关（setVideoURL 后自动播放）
     private var shouldAutoPlay = true
 
-    /// loading indicator（对应 BiliDemo 的 BDVideoPlayerUI 的 loadingIndicator）
+    /// loading indicator
     private let loadingIndicator: UIActivityIndicatorView = {
         let indicator = UIActivityIndicatorView(style: .large)
         indicator.color = .white
@@ -102,7 +107,7 @@ public final class VideoPlayerView: UIView {
         self.currentVideoId = videoId
         self.pendingSeekTime = 0
 
-        // 恢复播放进度（对应 BiliDemo 的 savedCurrentTime 逻辑）
+        //  恢复播放进度
         if let vid = videoId, !vid.isEmpty {
             let savedTime = PlaybackProgressManager.shared.currentTime(for: vid)
             if savedTime > 1.0 {
@@ -110,8 +115,8 @@ public final class VideoPlayerView: UIView {
             }
         }
 
-        // 通过 AVAssetResourceLoaderDelegate 注入 Referer/UA Header
-        let loader = VideoResourceLoader()
+        // 通过 AVAssetResourceLoaderDelegate 注入自定义 HTTP Header
+        let loader = VideoResourceLoader(headers: Self.customHeaders)
         self.resourceLoader = loader
 
         let asset: AVURLAsset
@@ -200,7 +205,7 @@ public final class VideoPlayerView: UIView {
         guard let duration = player?.currentItem?.duration,
               duration.isNumeric else { return }
         let time = CMTime(seconds: Double(progress) * duration.seconds, preferredTimescale: 600)
-        // 对应 BiliDemo 使用宽松容差 seek
+        //  使用宽松容差 seek
         player?.seek(to: time, toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
                      toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600))
     }
@@ -214,7 +219,7 @@ public final class VideoPlayerView: UIView {
             }
             .store(in: &cancellables)
 
-        // 对应 BiliDemo 的前后台切换处理
+        //  前后台切换处理
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
                 self?.appDidEnterBackground()
@@ -254,7 +259,7 @@ public final class VideoPlayerView: UIView {
     // MARK: - Progress Save/Restore
 
     /// 保存当前播放进度到 PlaybackProgressManager
-    /// 对应 BiliDemo 的 saveCurrentProgress
+    /// 保存当前播放进度
     private func saveCurrentProgress() {
         guard let videoId = currentVideoId, !videoId.isEmpty,
               let item = player?.currentItem,
@@ -284,7 +289,7 @@ public final class VideoPlayerView: UIView {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                         item.preferredForwardBufferDuration = 20.0
                     }
-                    // 恢复播放进度（对应 BiliDemo 的 seekToTime 续播）
+                    // 恢复播放进度（seekToTime 续播）
                     if self.pendingSeekTime > 0 {
                         let seekTime = CMTime(seconds: self.pendingSeekTime, preferredTimescale: 600)
                         // 宽松容差（±0.5s）加速关键帧定位
@@ -309,7 +314,7 @@ public final class VideoPlayerView: UIView {
             }
         }
 
-        // 对应 BiliDemo 的 playbackBufferEmpty KVO
+        //  playbackBufferEmpty KVO
         bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty) { [weak self] _, _ in
             guard let self else { return }
             DispatchQueue.main.async {
@@ -319,7 +324,7 @@ public final class VideoPlayerView: UIView {
             }
         }
 
-        // 对应 BiliDemo 的 playbackLikelyToKeepUp KVO
+        //  playbackLikelyToKeepUp KVO
         keepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp) { [weak self] _, _ in
             guard let self else { return }
             DispatchQueue.main.async {

@@ -5,7 +5,6 @@ import AOXFoundationKit
 // MARK: - Playback Progress Manager
 
 /// 视频播放进度管理器，保存和恢复视频播放位置
-/// 对应 BiliDemo 的 BDVideoPlaybackProgressManager
 ///
 /// 使用 concurrent DispatchQueue + barrier 实现读写分离:
 /// - 读操作 `queue.sync {}` 可并发
@@ -15,11 +14,11 @@ public final class PlaybackProgressManager: @unchecked Sendable {
 
     public static let shared = PlaybackProgressManager()
 
-    private let progressKey = "BDVideoPlaybackProgress"
-    private let currentTimeKey = "BDVideoPlaybackCurrentTime"
-    private let durationKey = "BDVideoPlaybackDuration"
+    private let progressKey = "AOXVideoPlaybackProgress"
+    private let currentTimeKey = "AOXVideoPlaybackCurrentTime"
+    private let durationKey = "AOXVideoPlaybackDuration"
 
-    private let queue = DispatchQueue(label: "com.bilidili.playback-progress", attributes: .concurrent)
+    private let queue = DispatchQueue(label: "com.aoxkit.playback-progress", attributes: .concurrent)
 
     private var progressCache: [String: Double] = [:]
     private var currentTimeCache: [String: Double] = [:]
@@ -40,7 +39,7 @@ public final class PlaybackProgressManager: @unchecked Sendable {
     public func saveProgress(videoId: String, progress: Double, currentTime: TimeInterval, duration: TimeInterval) {
         guard !videoId.isEmpty else { return }
 
-        // 对应 BiliDemo：只保存有效进度
+        // 只保存有效进度
         // progress > 0 && < 0.99 && currentTime > 5s && duration > 0
         guard progress > 0, progress < 0.99, currentTime > 5.0, duration > 0 else { return }
 

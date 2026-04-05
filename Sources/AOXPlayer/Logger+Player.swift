@@ -1,7 +1,7 @@
 import OSLog
 
 enum PlayerLogger {
-    private static let subsystem = Bundle.main.bundleIdentifier ?? "com.bilidili"
+    private static let subsystem = Bundle.main.bundleIdentifier ?? "com.aoxkit"
 
     static let resourceLoader = Logger(subsystem: subsystem, category: "ResourceLoader")
     static let player = Logger(subsystem: subsystem, category: "Player")

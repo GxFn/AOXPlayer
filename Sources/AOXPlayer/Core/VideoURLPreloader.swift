@@ -6,14 +6,13 @@ import AOXFoundationKit
 
 /// 视频播放地址预加载器
 /// 提前获取视频播放 URL，减少播放等待时间
-/// 对应 BiliDemo 中视频列表预加载播放地址的逻辑
 public final class VideoURLPreloader: @unchecked Sendable {
 
     public static let shared = VideoURLPreloader()
 
     /// 缓存：videoId → playURL
     private var urlCache: [String: String] = [:]
-    private let cacheQueue = DispatchQueue(label: "com.bilidili.video.preloader")
+    private let cacheQueue = DispatchQueue(label: "com.aoxkit.video.preloader")
     /// 正在预加载的 videoId 集合（防止重复请求）
     private var loadingSet: Set<String> = []
     /// 最大缓存条数

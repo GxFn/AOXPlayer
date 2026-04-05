@@ -4,7 +4,7 @@ import AOXFoundationKit
 
 // MARK: - Video Cache Manager
 
-/// 视频缓存管理器（对应 BiliDemo 的 BDVideoCacheManager）
+/// 视频缓存管理器
 /// 管理视频数据的本地文件缓存：按 URL hash 分文件、按字节偏移读写
 /// 线程安全：所有文件操作在串行队列上执行
 public final class VideoCacheManager: @unchecked Sendable {
@@ -13,11 +13,11 @@ public final class VideoCacheManager: @unchecked Sendable {
 
     private let cacheDirectoryURL: URL
     private let fileManager = FileManager.default
-    private let cacheQueue = DispatchQueue(label: "com.bilidili.video.cache")
+    private let cacheQueue = DispatchQueue(label: "com.aoxkit.video.cache")
 
     private init() {
         let cachesURL = fileManager.urls(for: .cachesDirectory, in: .userDomainMask).first!
-        cacheDirectoryURL = cachesURL.appendingPathComponent("BDVideoPlaybackCache")
+        cacheDirectoryURL = cachesURL.appendingPathComponent("AOXVideoPlaybackCache")
 
         if !fileManager.fileExists(atPath: cacheDirectoryURL.path) {
             try? fileManager.createDirectory(at: cacheDirectoryURL, withIntermediateDirectories: true)

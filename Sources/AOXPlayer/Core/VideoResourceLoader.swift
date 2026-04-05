@@ -6,10 +6,9 @@ import AOXFoundationKit
 // MARK: - Video Resource Loader
 
 /// 视频资源加载器，通过自定义 URL Scheme 拦截 AVPlayer 请求并注入 HTTP Header
-/// 对应 BiliDemo 的 BDVideoResourceLoader：
-/// - B站 CDN 要求 Referer: https://www.bilibili.com/ 否则返回 403
+/// - 某些 CDN 要求特定的 Referer/User-Agent，否则返回 403
 /// - AVPlayer 不原生支持自定义 HTTP Header
-/// - 通过 AVAssetResourceLoaderDelegate 代理请求，注入 Referer 和 User-Agent
+/// - 通过 AVAssetResourceLoaderDelegate 代理请求，注入自定义 Header
 final class VideoResourceLoader: NSObject {
 
     // MARK: - Types
@@ -19,12 +18,10 @@ final class VideoResourceLoader: NSObject {
 
     // MARK: - Constants
 
-    static let customScheme = "bdvideo"
+    static let customScheme = "aoxvideo"
 
-    static let bilibiliHeaders: [String: String] = [
-        "Referer": "https://www.bilibili.com/",
-        "User-Agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
-    ]
+    /// 默认请求头（宿主 App 可通过 init 注入自定义 Header）
+    static let defaultHeaders: [String: String] = [:]
 
     /// 默认媒体 Session 配置（匹配原 SessionPool.media 参数）
     private static func makeDefaultSession(delegate: URLSessionDelegate, queue: OperationQueue) -> URLSession {
@@ -46,7 +43,6 @@ final class VideoResourceLoader: NSObject {
     private var pendingRequests: [Int: AVAssetResourceLoadingRequest] = [:]
 
     /// 请求合并：相同 URL 的并发请求共享同一个 URLSessionDataTask
-    /// 对应 BiliDemo 的 BDVideoResourceRequestManager 请求合并逻辑
     private var requestGroups: [String: RequestGroup] = [:]
 
     /// 保护 pendingRequests 和 requestGroups 的锁，防止 invalidate/cancel/data 回调间的数据竞争
@@ -54,7 +50,7 @@ final class VideoResourceLoader: NSObject {
 
     /// 专用串行队列：处理 AVAssetResourceLoader 回调 + URLSession 回调
     /// 避免主线程被数据回调阻塞，提升首帧渲染速度
-    let delegateQueue = DispatchQueue(label: "com.bilidili.resourceloader")
+    let delegateQueue = DispatchQueue(label: "com.aoxkit.resourceloader")
 
     private struct RequestGroup {
         let taskId: Int
@@ -63,7 +59,7 @@ final class VideoResourceLoader: NSObject {
 
     // MARK: - Init
 
-    init(headers: [String: String] = VideoResourceLoader.bilibiliHeaders,
+    init(headers: [String: String] = VideoResourceLoader.defaultHeaders,
          sessionFactory: SessionFactory? = nil) {
         self.headers = headers
         super.init()
@@ -78,7 +74,7 @@ final class VideoResourceLoader: NSObject {
     // MARK: - URL Conversion
 
     /// 将真实 URL 转为自定义 Scheme URL（触发 AVAssetResourceLoaderDelegate）
-    /// https://cdn.bilivideo.com/v.mp4 → bdvideo://cdn.bilivideo.com/v.mp4
+    /// https://cdn.example.com/v.mp4 → aoxvideo://cdn.example.com/v.mp4
     static func customURL(from originalURL: URL) -> URL? {
         guard let scheme = originalURL.scheme else { return nil }
         let str = originalURL.absoluteString
@@ -87,13 +83,13 @@ final class VideoResourceLoader: NSObject {
     }
 
     /// 将自定义 Scheme URL 还原为真实 URL
-    /// bdvideo://cdn.bilivideo.com/v.mp4 → https://cdn.bilivideo.com/v.mp4
+    /// aoxvideo://cdn.example.com/v.mp4 → https://cdn.example.com/v.mp4
     static func originalURL(from customURL: URL) -> URL? {
         let str = customURL.absoluteString
         let prefix = customScheme + "://"
         guard str.hasPrefix(prefix) else { return nil }
         let rest = String(str.dropFirst(prefix.count))
-        // 保留原始协议（BiliDemo 可能返回 http:// 的视频 URL）
+        // 保留原始协议（服务端可能返回 http:// 的视频 URL）
         if rest.hasPrefix("http://") || rest.hasPrefix("https://") {
             return URL(string: rest)
         }
@@ -128,7 +124,7 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
         var request = URLRequest(url: originalURL)
         request.cachePolicy = .reloadIgnoringLocalCacheData
 
-        // 注入 B站 Header
+        // 注入自定义 Header
         for (key, value) in headers {
             request.setValue(value, forHTTPHeaderField: key)
         }
