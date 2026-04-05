@@ -6,27 +6,26 @@ import AOXFoundationKit
 // MARK: - Video Resource Loader
 
 /// 视频资源加载器，通过自定义 URL Scheme 拦截 AVPlayer 请求并注入 HTTP Header
-/// - 某些 CDN 要求特定的 Referer/User-Agent，否则返回 403
-/// - AVPlayer 不原生支持自定义 HTTP Header
-/// - 通过 AVAssetResourceLoaderDelegate 代理请求，注入自定义 Header
+///
+/// 线程模型（零锁设计）：
+/// - `delegateQueue` 是唯一的同步域（串行队列）
+/// - AVAssetResourceLoaderDelegate 回调 → delegateQueue
+/// - URLSessionDataDelegate 回调 → delegateQueue（共享 OperationQueue）
+/// - 所有状态（managers / taskToManager）只在 delegateQueue 上访问，不需要锁
 final class VideoResourceLoader: NSObject {
 
     // MARK: - Types
 
-    /// URLSession 工厂闭包，允许外部注入（如通过 SessionPool）
     typealias SessionFactory = (_ delegate: URLSessionDelegate, _ queue: OperationQueue) -> URLSession
 
     // MARK: - Constants
 
     static let customScheme = "aoxvideo"
-
-    /// 默认请求头（宿主 App 可通过 init 注入自定义 Header）
     static let defaultHeaders: [String: String] = [:]
 
-    /// 默认媒体 Session 配置（匹配原 SessionPool.media 参数）
     private static func makeDefaultSession(delegate: URLSessionDelegate, queue: OperationQueue) -> URLSession {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 1800
         config.httpMaximumConnectionsPerHost = 2
         config.networkServiceType = .responsiveAV
@@ -36,26 +35,15 @@ final class VideoResourceLoader: NSObject {
         return URLSession(configuration: config, delegate: delegate, delegateQueue: queue)
     }
 
-    // MARK: - Properties
+    // MARK: - Properties (delegateQueue-only)
 
     private let headers: [String: String]
     private var session: URLSession!
-    private var pendingRequests: [Int: AVAssetResourceLoadingRequest] = [:]
+    private var managers: [String: VideoResourceRequestManager] = [:]
+    private var taskToManager: [Int: VideoResourceRequestManager] = [:]
+    private let cacheManager = VideoCacheManager.shared
 
-    /// 请求合并：相同 URL 的并发请求共享同一个 URLSessionDataTask
-    private var requestGroups: [String: RequestGroup] = [:]
-
-    /// 保护 pendingRequests 和 requestGroups 的锁，防止 invalidate/cancel/data 回调间的数据竞争
-    private let requestsLock = NSLock()
-
-    /// 专用串行队列：处理 AVAssetResourceLoader 回调 + URLSession 回调
-    /// 避免主线程被数据回调阻塞，提升首帧渲染速度
     let delegateQueue = DispatchQueue(label: "com.aoxkit.resourceloader")
-
-    private struct RequestGroup {
-        let taskId: Int
-        var loadingRequests: [AVAssetResourceLoadingRequest]
-    }
 
     // MARK: - Init
 
@@ -67,14 +55,11 @@ final class VideoResourceLoader: NSObject {
         let opQueue = OperationQueue()
         opQueue.underlyingQueue = delegateQueue
         opQueue.maxConcurrentOperationCount = 1
-        let factory = sessionFactory ?? Self.makeDefaultSession
-        session = factory(self, opQueue)
+        session = (sessionFactory ?? Self.makeDefaultSession)(self, opQueue)
     }
 
     // MARK: - URL Conversion
 
-    /// 将真实 URL 转为自定义 Scheme URL（触发 AVAssetResourceLoaderDelegate）
-    /// https://cdn.example.com/v.mp4 → aoxvideo://cdn.example.com/v.mp4
     static func customURL(from originalURL: URL) -> URL? {
         guard let scheme = originalURL.scheme else { return nil }
         let str = originalURL.absoluteString
@@ -82,14 +67,11 @@ final class VideoResourceLoader: NSObject {
         return URL(string: customScheme + str[idx...])
     }
 
-    /// 将自定义 Scheme URL 还原为真实 URL
-    /// aoxvideo://cdn.example.com/v.mp4 → https://cdn.example.com/v.mp4
     static func originalURL(from customURL: URL) -> URL? {
         let str = customURL.absoluteString
         let prefix = customScheme + "://"
         guard str.hasPrefix(prefix) else { return nil }
         let rest = String(str.dropFirst(prefix.count))
-        // 保留原始协议（服务端可能返回 http:// 的视频 URL）
         if rest.hasPrefix("http://") || rest.hasPrefix("https://") {
             return URL(string: rest)
         }
@@ -100,9 +82,77 @@ final class VideoResourceLoader: NSObject {
 
     func invalidate() {
         session.invalidateAndCancel()
-        requestsLock.withLock {
-            pendingRequests.removeAll()
-            requestGroups.removeAll()
+        delegateQueue.async { [self] in
+            for (_, mgr) in managers { mgr.cancelAll() }
+            managers.removeAll()
+            taskToManager.removeAll()
+        }
+    }
+
+    // MARK: - Manager Access (delegateQueue-only)
+
+    private func getOrCreateManager(for url: URL) -> VideoResourceRequestManager {
+        let key = url.absoluteString
+        if let existing = managers[key] { return existing }
+        let mgr = VideoResourceRequestManager(url: url, session: session, headers: headers)
+        mgr.delegate = self
+        managers[key] = mgr
+        return mgr
+    }
+
+    private func cleanupManagerIfEmpty(for url: URL) {
+        let key = url.absoluteString
+        if let mgr = managers[key], mgr.loadingRequests.isEmpty {
+            managers.removeValue(forKey: key)
+        }
+    }
+
+    // MARK: - Cache Check
+
+    private func serveCacheHit(
+        _ loadingRequest: AVAssetResourceLoadingRequest,
+        originalURL: URL,
+        offset: Int64,
+        length: Int64
+    ) -> Bool {
+        // 首次请求（带 contentInformationRequest）必须走 HTTP 获取准确的 contentLength
+        guard loadingRequest.contentInformationRequest == nil else { return false }
+
+        guard length > 0,
+              cacheManager.hasCachedData(for: originalURL, offset: offset, length: Int(length)),
+              let cached = cacheManager.readData(for: originalURL, offset: offset, length: Int(length)),
+              !cached.isEmpty else { return false }
+
+        loadingRequest.dataRequest?.respond(with: cached)
+        loadingRequest.finishLoading()
+        return true
+    }
+
+    // MARK: - Content Info
+
+    /// 从 HTTP 响应设置 contentInformationRequest（仅首次设置，后续跳过）
+    private func fillContentInfo(_ lr: AVAssetResourceLoadingRequest, from response: HTTPURLResponse) {
+        guard let info = lr.contentInformationRequest, info.contentType == nil else { return }
+
+        // contentType：UTType identifier（CDN 返回 octet-stream 时回退 MP4）
+        let mimeType = response.mimeType ?? "video/mp4"
+        if let utType = UTType(mimeType: mimeType), utType.conforms(to: .audiovisualContent) {
+            info.contentType = utType.identifier
+        } else {
+            info.contentType = UTType.mpeg4Movie.identifier
+        }
+
+        // contentLength：优先 Content-Range，回退 Content-Length
+        if let range = response.value(forHTTPHeaderField: "Content-Range"),
+           let totalStr = range.split(separator: "/").last,
+           let total = Int64(totalStr) {
+            info.contentLength = total
+            info.isByteRangeAccessSupported = true
+        } else {
+            if response.expectedContentLength != NSURLSessionTransferSizeUnknown {
+                info.contentLength = response.expectedContentLength
+            }
+            info.isByteRangeAccessSupported = response.statusCode == 206
         }
     }
 }
@@ -117,54 +167,24 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
     ) -> Bool {
         guard let requestURL = loadingRequest.request.url,
               let originalURL = Self.originalURL(from: requestURL) else {
-            PlayerLogger.resourceLoader.warning("无法解析 URL")
             return false
         }
 
-        var request = URLRequest(url: originalURL)
-        request.cachePolicy = .reloadIgnoringLocalCacheData
-
-        // 注入自定义 Header
-        for (key, value) in headers {
-            request.setValue(value, forHTTPHeaderField: key)
-        }
-
-        // 处理 AVPlayer 的 Range 请求
-        var rangeKey = originalURL.absoluteString
-        if let dataRequest = loadingRequest.dataRequest {
-            let offset = dataRequest.requestedOffset
-            if dataRequest.requestsAllDataToEndOfResource {
-                request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range")
-                rangeKey += "_\(offset)-"
+        // 缓存优先
+        if let dr = loadingRequest.dataRequest {
+            let offset = dr.currentOffset
+            let length: Int64
+            if dr.requestsAllDataToEndOfResource {
+                length = VideoResourceRequestManager.actualRequestEnd(for: dr) - offset
             } else {
-                let end = offset + Int64(dataRequest.requestedLength) - 1
-                request.setValue("bytes=\(offset)-\(end)", forHTTPHeaderField: "Range")
-                rangeKey += "_\(offset)-\(end)"
+                length = Int64(dr.requestedLength)
+            }
+            if serveCacheHit(loadingRequest, originalURL: originalURL, offset: offset, length: length) {
+                return true
             }
         }
 
-        // 请求合并：如果已有相同 range 的请求在飞，合并到同一 group
-        let mergedCount: Int? = requestsLock.withLock {
-            if var group = requestGroups[rangeKey] {
-                group.loadingRequests.append(loadingRequest)
-                requestGroups[rangeKey] = group
-                return group.loadingRequests.count
-            }
-            return nil
-        }
-
-        if let count = mergedCount {
-            PlayerLogger.resourceLoader.debug("合并请求: \(rangeKey.suffix(40)), 当前组内 \(count) 个")
-            return true
-        }
-
-        let task = session.dataTask(with: request)
-        requestsLock.withLock {
-            pendingRequests[task.taskIdentifier] = loadingRequest
-            requestGroups[rangeKey] = RequestGroup(taskId: task.taskIdentifier, loadingRequests: [loadingRequest])
-        }
-        task.resume()
-
+        getOrCreateManager(for: originalURL).addRequest(loadingRequest)
         return true
     }
 
@@ -172,21 +192,9 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
         _ resourceLoader: AVAssetResourceLoader,
         didCancel loadingRequest: AVAssetResourceLoadingRequest
     ) {
-        requestsLock.withLock {
-            for (taskId, request) in pendingRequests where request === loadingRequest {
-                pendingRequests.removeValue(forKey: taskId)
-                break
-            }
-            // 同时从请求组中移除已取消的 loadingRequest
-            for (key, var group) in requestGroups {
-                group.loadingRequests.removeAll { $0 === loadingRequest }
-                if group.loadingRequests.isEmpty {
-                    requestGroups.removeValue(forKey: key)
-                } else {
-                    requestGroups[key] = group
-                }
-            }
-        }
+        guard let url = loadingRequest.request.url,
+              let originalURL = Self.originalURL(from: url) else { return }
+        managers[originalURL.absoluteString]?.removeRequest(loadingRequest)
     }
 }
 
@@ -200,89 +208,117 @@ extension VideoResourceLoader: URLSessionDataDelegate {
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        let loadingRequest = requestsLock.withLock { pendingRequests[dataTask.taskIdentifier] }
-
-        guard let loadingRequest else {
+        guard let mgr = resolveManager(for: dataTask),
+              mgr.isCurrentTask(dataTask.taskIdentifier) else {
             completionHandler(.cancel)
             return
         }
-
-        if let httpResponse = response as? HTTPURLResponse,
-           let contentInfo = loadingRequest.contentInformationRequest {
-            // MIME → UTType
-            let mimeType = httpResponse.mimeType ?? "video/mp4"
-            if let utType = UTType(mimeType: mimeType) {
-                contentInfo.contentType = utType.identifier
-            } else {
-                contentInfo.contentType = UTType.mpeg4Movie.identifier
-            }
-            contentInfo.isByteRangeAccessSupported = true
-
-            // 解析总长度
-            if let contentRange = httpResponse.value(forHTTPHeaderField: "Content-Range"),
-               let totalStr = contentRange.split(separator: "/").last,
-               let total = Int64(totalStr) {
-                contentInfo.contentLength = total
-            } else if response.expectedContentLength != NSURLSessionTransferSizeUnknown {
-                contentInfo.contentLength = response.expectedContentLength
-            }
-        }
-
+        mgr.handleResponse(response)
         completionHandler(.allow)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        let (mainRequest, groupRequests) = requestsLock.withLock { () -> (AVAssetResourceLoadingRequest?, [AVAssetResourceLoadingRequest]) in
-            let main = pendingRequests[dataTask.taskIdentifier]
-            var others: [AVAssetResourceLoadingRequest] = []
-            for (_, group) in requestGroups where group.taskId == dataTask.taskIdentifier {
-                for lr in group.loadingRequests where lr !== main {
-                    others.append(lr)
-                }
-            }
-            return (main, others)
-        }
-
-        // 分发数据给主 loadingRequest
-        mainRequest?.dataRequest?.respond(with: data)
-        // 分发数据给合并组内所有 loadingRequest
-        for lr in groupRequests {
-            lr.dataRequest?.respond(with: data)
-        }
+        guard let mgr = taskToManager[dataTask.taskIdentifier],
+              mgr.isCurrentTask(dataTask.taskIdentifier) else { return }
+        mgr.handleData(data)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         let taskId = task.taskIdentifier
+        guard let mgr = taskToManager.removeValue(forKey: taskId) else { return }
+        guard mgr.isCurrentTask(taskId) else { return }
+        mgr.handleCompletion(error: error)
+    }
 
-        let allRequests: [AVAssetResourceLoadingRequest] = requestsLock.withLock {
-            let mainRequest = pendingRequests.removeValue(forKey: taskId)
+    private func resolveManager(for dataTask: URLSessionDataTask) -> VideoResourceRequestManager? {
+        if let mgr = taskToManager[dataTask.taskIdentifier] { return mgr }
+        guard let url = dataTask.originalRequest?.url else { return nil }
+        return managers[url.absoluteString]
+    }
+}
 
-            // 找到并移除对应的请求组
-            var groupKey: String?
-            for (key, group) in requestGroups where group.taskId == taskId {
-                groupKey = key
-                break
+// MARK: - VideoResourceRequestManagerDelegate
+
+extension VideoResourceLoader: VideoResourceRequestManagerDelegate {
+
+    func requestManager(_ manager: VideoResourceRequestManager, didCreateTaskWithId taskId: Int) {
+        taskToManager[taskId] = manager
+    }
+
+    func requestManager(_ manager: VideoResourceRequestManager, didReceive response: URLResponse) {
+        guard let http = response as? HTTPURLResponse else { return }
+        for lr in manager.loadingRequests where !lr.isFinished && !lr.isCancelled {
+            fillContentInfo(lr, from: http)
+        }
+    }
+
+    func requestManager(_ manager: VideoResourceRequestManager, didReceive data: Data, at offset: Int64) {
+        let dataEnd = offset + Int64(data.count)
+        var finished: [AVAssetResourceLoadingRequest] = []
+
+        for lr in manager.loadingRequests {
+            guard !lr.isFinished, !lr.isCancelled, let dr = lr.dataRequest else { continue }
+
+            let reqStart = dr.currentOffset
+            let reqEnd = VideoResourceRequestManager.actualRequestEnd(for: dr)
+            guard offset < reqEnd, dataEnd > reqStart else { continue }
+
+            // 探测请求：仅回传 AVPlayer 请求的字节数
+            if dr.requestedLength <= VideoResourceRequestManager.probeThreshold,
+               dr.requestedOffset == 0 {
+                if let http = manager.httpResponse { fillContentInfo(lr, from: http) }
+                let sendLen = min(dr.requestedLength, data.count)
+                if sendLen > 0 { dr.respond(with: data.subdata(in: 0 ..< sendLen)) }
+                lr.finishLoading()
+                finished.append(lr)
+                continue
             }
 
-            if let key = groupKey, let group = requestGroups.removeValue(forKey: key) {
-                return group.loadingRequests
-            } else if let main = mainRequest {
-                return [main]
+            // 精确交集分发
+            let sendStart = max(offset, reqStart)
+            let sendEnd = min(dataEnd, reqEnd)
+            guard sendEnd > sendStart else { continue }
+
+            let chunkStart = Int(sendStart - offset)
+            let chunkEnd = chunkStart + Int(sendEnd - sendStart)
+            guard chunkEnd <= data.count else { continue }
+
+            dr.respond(with: data.subdata(in: chunkStart ..< chunkEnd))
+
+            if dr.currentOffset >= reqEnd {
+                lr.finishLoading()
+                finished.append(lr)
             }
-            return []
         }
 
-        // 完成所有 loadingRequest
-        for lr in allRequests {
+        for lr in finished { manager.removeRequest(lr) }
+        cacheManager.writeData(data, for: manager.url, offset: offset)
+    }
+
+    func requestManager(_ manager: VideoResourceRequestManager, didCompleteWithError error: Error?) {
+        // 内部 task 替换产生的取消，忽略
+        if let nsErr = error as? NSError,
+           nsErr.domain == NSURLErrorDomain,
+           nsErr.code == NSURLErrorCancelled {
+            return
+        }
+
+        for lr in manager.loadingRequests where !lr.isFinished && !lr.isCancelled {
             if let error {
                 lr.finishLoading(with: error)
+            } else if let dr = lr.dataRequest {
+                if dr.currentOffset >= VideoResourceRequestManager.actualRequestEnd(for: dr) {
+                    lr.finishLoading()
+                }
             } else {
                 lr.finishLoading()
             }
         }
 
         if let error {
-            PlayerLogger.resourceLoader.error("请求失败: \(error.localizedDescription)")
+            PlayerLogger.resourceLoader.error("下载失败: \(error.localizedDescription), file=\(manager.url.lastPathComponent)")
         }
+
+        cleanupManagerIfEmpty(for: manager.url)
     }
 }

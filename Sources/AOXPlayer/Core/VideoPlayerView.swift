@@ -22,16 +22,32 @@ public final class VideoPlayerView: UIView {
     private var player: AVPlayer?
     private var playerLayer: AVPlayerLayer?
     private var playerItemObservation: NSKeyValueObservation?
-    private var bufferEmptyObservation: NSKeyValueObservation?
-    private var keepUpObservation: NSKeyValueObservation?
+    private var timeControlObservation: NSKeyValueObservation?
     private var timeObserverToken: Any?
-    private var resourceLoader: VideoResourceLoader?
+    private var resourceLoaders: [VideoResourceLoader] = []
     private var cancellables = Set<AnyCancellable>()
+    /// AVPlayerItemDidPlayToEndTime 订阅（每个 item 独立）
+    private var endOfItemCancellable: AnyCancellable?
 
     /// 当前视频标识，用于续播
     private var currentVideoId: String?
+    /// 当前视频 URL（用于重试）
+    private var currentVideoURL: URL?
+    /// API 提供的已知时长（秒），用于 fMP4 时长不可靠时的回退
+    private var knownDuration: TimeInterval = 0
     /// 待恢复的播放时间（秒）
     private var pendingSeekTime: TimeInterval = 0
+
+    // MARK: - Retry State
+
+    /// 当前重试次数
+    private var retryCount = 0
+    /// 最大重试次数
+    private static let maxRetryCount = 3
+    /// 上次错误时间（防止频繁重试，5秒冷却）
+    private var lastErrorTime: TimeInterval = 0
+    /// 重试冷却时间（秒）
+    private static let retryCooldown: TimeInterval = 5.0
 
     private let stateRelay = BehaviorRelay<PlaybackState>(value: .idle)
     private let progressRelay = BehaviorRelay<Float>(value: 0)
@@ -84,28 +100,38 @@ public final class VideoPlayerView: UIView {
 
     // MARK: - Public Methods
 
-    public func setVideoURL(_ url: URL, videoId: String? = nil) {
+    public func setVideoURLs(videoURL: URL, audioURL: URL?, videoId: String? = nil, knownDuration: TimeInterval? = nil) {
+        setVideoURL(videoURL, videoId: videoId, knownDuration: knownDuration)
+    }
+
+    public func setVideoURL(_ url: URL, videoId: String? = nil, knownDuration: TimeInterval? = nil) {
         // 保存上一个视频的进度
         saveCurrentProgress()
 
         // 轻量清理观察者，但不置空 currentItem（避免 double replaceItem 的 pipeline 重置开销）
         removePeriodicTimeObserver()
+        endOfItemCancellable?.cancel()
+        endOfItemCancellable = nil
         playerItemObservation?.invalidate()
         playerItemObservation = nil
-        bufferEmptyObservation?.invalidate()
-        bufferEmptyObservation = nil
-        keepUpObservation?.invalidate()
-        keepUpObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         player?.pause()
-        resourceLoader?.invalidate()
-        resourceLoader = nil
+        for loader in resourceLoaders {
+            loader.invalidate()
+        }
+        resourceLoaders.removeAll()
 
         stateRelay.accept(.loading)
         loadingIndicator.startAnimating()
 
-        // 记录当前视频标识
+        // 记录当前视频标识和 URL
         self.currentVideoId = videoId
+        self.currentVideoURL = url
+        self.knownDuration = knownDuration ?? 0
         self.pendingSeekTime = 0
+        // 切换新视频时重置重试计数
+        self.retryCount = 0
 
         //  恢复播放进度
         if let vid = videoId, !vid.isEmpty {
@@ -115,50 +141,21 @@ public final class VideoPlayerView: UIView {
             }
         }
 
-        // 通过 AVAssetResourceLoaderDelegate 注入自定义 HTTP Header
+        // 自定义 scheme + resource loader 注入 CDN Header（Referer/UA）
         let loader = VideoResourceLoader(headers: Self.customHeaders)
-        self.resourceLoader = loader
-
-        let asset: AVURLAsset
-        if let customURL = VideoResourceLoader.customURL(from: url) {
-            asset = AVURLAsset(url: customURL)
-            asset.resourceLoader.setDelegate(loader, queue: loader.delegateQueue)
-        } else {
-            asset = AVURLAsset(url: url)
-        }
+        let asset = makeAsset(from: url, loader: loader)
+        self.resourceLoaders = [loader]
 
         let item = AVPlayerItem(asset: asset)
-        // 极小初始缓冲（2s），获取少量数据就开播；readyToPlay 后逐步提升
-        item.preferredForwardBufferDuration = 2.0
-        item.audioTimePitchAlgorithm = .lowQualityZeroLatency
-
-        // 复用 AVPlayer/AVPlayerLayer，直接替换 item（不先置 nil）
-        if let player = self.player {
-            player.replaceCurrentItem(with: item)
-            player.automaticallyWaitsToMinimizeStalling = false
-        } else {
-            let p = AVPlayer(playerItem: item)
-            p.automaticallyWaitsToMinimizeStalling = false
-            self.player = p
-            let layer = AVPlayerLayer(player: p)
-            layer.videoGravity = .resizeAspect
-            layer.frame = bounds
-            self.layer.insertSublayer(layer, at: 0)
-            self.playerLayer = layer
-        }
-
-        observePlayerItem(item)
-        addPeriodicTimeObserver()
-
-        // 续播预 seek：在 readyToPlay 之前告知 AVPlayer 目标位置
-        if pendingSeekTime > 0 {
-            let seekTime = CMTime(seconds: pendingSeekTime, preferredTimescale: 600)
-            let tolerance = CMTime(seconds: 1.0, preferredTimescale: 600)
-            player?.seek(to: seekTime, toleranceBefore: tolerance, toleranceAfter: tolerance)
-        }
+        applyPlayerItem(item)
     }
 
     public func play() {
+        // item 未 ready 时不真正播放，仅标记自动播放——readyToPlay 后由 observer 接管
+        guard player?.currentItem?.status == .readyToPlay else {
+            shouldAutoPlay = true
+            return
+        }
         player?.play()
         stateRelay.accept(.playing)
     }
@@ -184,17 +181,21 @@ public final class VideoPlayerView: UIView {
     /// 清理当前 item 的观察和资源，但保留 player/layer 供下一个视频复用
     private func cleanupCurrentItem() {
         removePeriodicTimeObserver()
+        endOfItemCancellable?.cancel()
+        endOfItemCancellable = nil
         playerItemObservation?.invalidate()
         playerItemObservation = nil
-        bufferEmptyObservation?.invalidate()
-        bufferEmptyObservation = nil
-        keepUpObservation?.invalidate()
-        keepUpObservation = nil
+        timeControlObservation?.invalidate()
+        timeControlObservation = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
-        resourceLoader?.invalidate()
-        resourceLoader = nil
+        for loader in resourceLoaders {
+            loader.invalidate()
+        }
+        resourceLoaders.removeAll()
         currentVideoId = nil
+        currentVideoURL = nil
+        knownDuration = 0
         pendingSeekTime = 0
         progressRelay.accept(0)
         currentTimeRelay.accept(0)
@@ -205,20 +206,53 @@ public final class VideoPlayerView: UIView {
         guard let duration = player?.currentItem?.duration,
               duration.isNumeric else { return }
         let time = CMTime(seconds: Double(progress) * duration.seconds, preferredTimescale: 600)
-        //  使用宽松容差 seek
-        player?.seek(to: time, toleranceBefore: CMTime(seconds: 0.1, preferredTimescale: 600),
-                     toleranceAfter: CMTime(seconds: 0.1, preferredTimescale: 600))
+        let tolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
+        player?.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance)
     }
 
     // MARK: - Private
 
-    private func setupNotifications() {
-        NotificationCenter.default.publisher(for: .AVPlayerItemDidPlayToEndTime)
-            .sink { [weak self] notification in
-                self?.playerDidFinish(notification)
-            }
-            .store(in: &cancellables)
+    private func makeAsset(from url: URL, loader: VideoResourceLoader) -> AVURLAsset {
+        // 与 BiliDemo 一致：durl 模式下不需要精确时长解析
+        let options: [String: Any] = [AVURLAssetPreferPreciseDurationAndTimingKey: false]
+        if let customURL = VideoResourceLoader.customURL(from: url) {
+            let asset = AVURLAsset(url: customURL, options: options)
+            asset.resourceLoader.setDelegate(loader, queue: loader.delegateQueue)
+            return asset
+        }
+        return AVURLAsset(url: url, options: options)
+    }
 
+    private func applyPlayerItem(_ item: AVPlayerItem) {
+        // 与 BiliDemo 一致：30s 前向缓冲
+        item.preferredForwardBufferDuration = 30.0
+        item.audioTimePitchAlgorithm = .lowQualityZeroLatency
+
+        // 先注册 KVO，再设置 item——避免 readyToPlay 在 KVO 注册前发生
+        observePlayerItem(item)
+
+        // 复用 AVPlayer/AVPlayerLayer，直接替换 item（不先置 nil）
+        if let player = self.player {
+            player.replaceCurrentItem(with: item)
+        } else {
+            let p = AVPlayer(playerItem: item)
+            self.player = p
+            let layer = AVPlayerLayer(player: p)
+            layer.videoGravity = .resizeAspect
+            layer.frame = bounds
+            self.layer.insertSublayer(layer, at: 0)
+            self.playerLayer = layer
+        }
+        // 让系统管理缓冲和 stall，避免纯视频流反复卡顿
+        player?.automaticallyWaitsToMinimizeStalling = true
+
+        // 观察 player 的 timeControlStatus 来精确检测播放/缓冲/暂停状态
+        observeTimeControlStatus()
+
+        addPeriodicTimeObserver()
+    }
+
+    private func setupNotifications() {
         //  前后台切换处理
         NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
             .sink { [weak self] _ in
@@ -234,7 +268,6 @@ public final class VideoPlayerView: UIView {
     }
 
     private func playerDidFinish(_ notification: Notification) {
-        guard notification.object as? AVPlayerItem === player?.currentItem else { return }
         stateRelay.accept(.finished)
         // 播放完成时清除续播记录（已看完）
         if let videoId = currentVideoId, !videoId.isEmpty {
@@ -254,6 +287,80 @@ public final class VideoPlayerView: UIView {
 
     private func appWillEnterForeground() {
         if wasPlayingBeforeBackground { play() }
+    }
+
+    // MARK: - Error Retry (指数退避，参考 BiliDemo)
+
+    /// 尝试重试，返回 true 表示已安排重试，false 表示放弃
+    private func attemptRetry(for error: Error) -> Bool {
+        let now = ProcessInfo.processInfo.systemUptime
+
+        // 冷却期内不重复重试
+        if now - lastErrorTime < Self.retryCooldown, retryCount > 0 {
+            PlayerLogger.player.warning("重试冷却中，跳过")
+            return false
+        }
+        lastErrorTime = now
+
+        guard retryCount < Self.maxRetryCount else {
+            PlayerLogger.player.error("已达最大重试次数(\(Self.maxRetryCount))，放弃")
+            retryCount = 0
+            return false
+        }
+
+        // 判断是否为可重试错误
+        guard Self.isRetryableError(error) else {
+            PlayerLogger.player.error("不可重试的错误: \(error.localizedDescription)")
+            return false
+        }
+
+        retryCount += 1
+        // 指数退避：1s / 2s / 4s
+        let delay = pow(2.0, Double(retryCount - 1))
+        PlayerLogger.player.info("准备重试 \(self.retryCount)/\(Self.maxRetryCount)，延迟 \(delay, format: .fixed(precision: 0))s")
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, let url = self.currentVideoURL else { return }
+            let wasPlaying = self.shouldAutoPlay || self.stateRelay.value.isPlaying
+            let videoId = self.currentVideoId
+            // 保留当前 retryCount（setVideoURL 会重置，需要恢复）
+            let savedRetryCount = self.retryCount
+            self.setVideoURL(url, videoId: videoId)
+            self.retryCount = savedRetryCount
+            if wasPlaying {
+                self.shouldAutoPlay = true
+            }
+        }
+        return true
+    }
+
+    /// 判断错误是否可重试（网络类 + 部分 AVFoundation 临时错误）
+    private static func isRetryableError(_ error: Error) -> Bool {
+        let nsError = error as NSError
+        let code = nsError.code
+        let domain = nsError.domain
+
+        // NSURLErrorDomain 网络错误
+        if domain == NSURLErrorDomain {
+            switch code {
+            case NSURLErrorTimedOut,
+                 NSURLErrorNetworkConnectionLost,
+                 NSURLErrorNotConnectedToInternet,
+                 NSURLErrorCannotConnectToHost,
+                 NSURLErrorDNSLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }
+
+        // AVFoundation 临时错误
+        if domain == AVFoundationErrorDomain {
+            // AVErrorUnknown(-11800) / AVErrorMediaServicesWereReset(-11819)
+            return code == -11800 || code == -11819 || code == -11839
+        }
+
+        return false
     }
 
     // MARK: - Progress Save/Restore
@@ -276,25 +383,36 @@ public final class VideoPlayerView: UIView {
     }
 
     private func observePlayerItem(_ item: AVPlayerItem) {
+        // 按 item 订阅 didPlayToEndTime（不会收到其他 VideoPlayerView 的 item 通知）
+        endOfItemCancellable = NotificationCenter.default
+            .publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
+            .sink { [weak self] notification in
+                self?.playerDidFinish(notification)
+            }
+
         playerItemObservation = item.observe(\.status) { [weak self] item, _ in
             guard let self else { return }
             DispatchQueue.main.async {
                 switch item.status {
                 case .readyToPlay:
-                    self.durationRelay.accept(item.duration.seconds)
-                    self.loadingIndicator.stopAnimating()
-                    // ready 后第一阶段：提升到 8s，保证初始播放流畅
-                    item.preferredForwardBufferDuration = 8.0
-                    // 3 秒后第二阶段：提升到 20s，确保长期流畅
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
-                        item.preferredForwardBufferDuration = 20.0
+                    // fMP4 的 item.duration 可能为 nan/0/极短值，优先使用 API 提供的时长
+                    let itemDur = item.duration.seconds
+                    let effectiveDuration: TimeInterval
+                    if itemDur.isFinite, itemDur > 1.0 {
+                        effectiveDuration = itemDur
+                    } else if self.knownDuration > 0 {
+                        effectiveDuration = self.knownDuration
+                    } else {
+                        effectiveDuration = itemDur
                     }
+                    self.durationRelay.accept(effectiveDuration)
+                    self.loadingIndicator.stopAnimating()
+                    // 成功加载后，重置重试计数
+                    self.retryCount = 0
                     // 恢复播放进度（seekToTime 续播）
                     if self.pendingSeekTime > 0 {
                         let seekTime = CMTime(seconds: self.pendingSeekTime, preferredTimescale: 600)
-                        // 宽松容差（±0.5s）加速关键帧定位
                         let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
-                        PlayerLogger.player.debug("续播 seek to \(self.pendingSeekTime, format: .fixed(precision: 1))s")
                         self.player?.seek(to: seekTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
                             guard let self, self.shouldAutoPlay else { return }
                             self.play()
@@ -306,30 +424,33 @@ public final class VideoPlayerView: UIView {
                 case .failed:
                     self.loadingIndicator.stopAnimating()
                     if let error = item.error {
-                        self.stateRelay.accept(.failed(error.localizedDescription))
+                        // 尝试智能重试（指数退避）
+                        if !self.attemptRetry(for: error) {
+                            self.stateRelay.accept(.failed(error.localizedDescription))
+                        }
                     }
                 default:
                     break
                 }
             }
         }
+    }
 
-        //  playbackBufferEmpty KVO
-        bufferEmptyObservation = item.observe(\.isPlaybackBufferEmpty) { [weak self] _, _ in
+    /// 观察 AVPlayer.timeControlStatus 精确检测播放/缓冲/暂停状态
+    private func observeTimeControlStatus() {
+        timeControlObservation = player?.observe(\.timeControlStatus) { [weak self] player, _ in
             guard let self else { return }
             DispatchQueue.main.async {
-                if item.isPlaybackBufferEmpty {
-                    self.loadingIndicator.startAnimating()
-                }
-            }
-        }
-
-        //  playbackLikelyToKeepUp KVO
-        keepUpObservation = item.observe(\.isPlaybackLikelyToKeepUp) { [weak self] _, _ in
-            guard let self else { return }
-            DispatchQueue.main.async {
-                if item.isPlaybackLikelyToKeepUp {
+                switch player.timeControlStatus {
+                case .playing:
                     self.loadingIndicator.stopAnimating()
+                    self.stateRelay.accept(.playing)
+                case .waitingToPlayAtSpecifiedRate:
+                    self.loadingIndicator.startAnimating()
+                case .paused:
+                    self.loadingIndicator.stopAnimating()
+                @unknown default:
+                    break
                 }
             }
         }
@@ -338,12 +459,13 @@ public final class VideoPlayerView: UIView {
     private func addPeriodicTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserverToken = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            guard let self,
-                  let duration = self.player?.currentItem?.duration,
-                  duration.isNumeric, duration.seconds > 0 else { return }
+            guard let self else { return }
             let current = time.seconds
+            // 优先使用 durationRelay（已包含 API 修正时长）
+            let duration = self.durationRelay.value
+            guard duration.isFinite, duration > 0 else { return }
             self.currentTimeRelay.accept(current)
-            self.progressRelay.accept(Float(current / duration.seconds))
+            self.progressRelay.accept(Float(current / duration))
         }
     }
 

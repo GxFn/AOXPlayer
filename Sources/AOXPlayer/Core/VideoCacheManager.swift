@@ -4,9 +4,7 @@ import AOXFoundationKit
 
 // MARK: - Video Cache Manager
 
-/// 视频缓存管理器
-/// 管理视频数据的本地文件缓存：按 URL hash 分文件、按字节偏移读写
-/// 线程安全：所有文件操作在串行队列上执行
+/// 视频缓存管理器：按 URL hash 分文件、按字节偏移读写，仅允许连续写入（无稀疏文件）
 public final class VideoCacheManager: @unchecked Sendable {
 
     public static let shared = VideoCacheManager()
@@ -24,15 +22,13 @@ public final class VideoCacheManager: @unchecked Sendable {
         }
     }
 
-    // MARK: - Public
+    // MARK: - Read
 
-    /// 读取缓存数据
     public func readData(for url: URL, offset: Int64, length: Int) -> Data? {
         var result: Data?
         cacheQueue.sync {
             let path = cacheFilePath(for: url)
-            guard fileManager.fileExists(atPath: path),
-                  let handle = FileHandle(forReadingAtPath: path) else { return }
+            guard let handle = FileHandle(forReadingAtPath: path) else { return }
             defer { try? handle.close() }
             do {
                 try handle.seek(toOffset: UInt64(offset))
@@ -45,18 +41,29 @@ public final class VideoCacheManager: @unchecked Sendable {
         return result
     }
 
-    /// 写入缓存数据
+    // MARK: - Write
+
+    /// 仅当 offset 与已有数据连续时才写入，防止稀疏文件空洞
     public func writeData(_ data: Data, for url: URL, offset: Int64) {
         guard !data.isEmpty else { return }
         cacheQueue.async { [self] in
             let path = cacheFilePath(for: url)
+
+            let currentSize: Int64
+            if let attrs = try? fileManager.attributesOfItem(atPath: path),
+               let size = attrs[.size] as? UInt64 {
+                currentSize = Int64(size)
+            } else {
+                currentSize = 0
+            }
+
+            // 仅允许连续写入（offset <= currentSize）
+            guard offset <= currentSize else { return }
+
             if !fileManager.fileExists(atPath: path) {
                 fileManager.createFile(atPath: path, contents: nil)
             }
-            guard let handle = FileHandle(forWritingAtPath: path) else {
-                PlayerLogger.videoCache.warning("无法打开文件句柄: \(path)")
-                return
-            }
+            guard let handle = FileHandle(forWritingAtPath: path) else { return }
             defer { try? handle.close() }
             do {
                 try handle.seek(toOffset: UInt64(offset))
@@ -68,20 +75,20 @@ public final class VideoCacheManager: @unchecked Sendable {
         }
     }
 
-    /// 检查是否有缓存数据
+    // MARK: - Query
+
     public func hasCachedData(for url: URL, offset: Int64, length: Int) -> Bool {
         var result = false
         cacheQueue.sync {
             let path = cacheFilePath(for: url)
-            guard fileManager.fileExists(atPath: path),
-                  let attrs = try? fileManager.attributesOfItem(atPath: path),
-                  let fileSize = attrs[.size] as? UInt64 else { return }
-            result = UInt64(offset) < fileSize && UInt64(offset) + UInt64(length) <= fileSize
+            if let attrs = try? fileManager.attributesOfItem(atPath: path),
+               let fileSize = attrs[.size] as? UInt64 {
+                result = UInt64(offset) + UInt64(length) <= fileSize
+            }
         }
         return result
     }
 
-    /// 获取缓存文件大小
     public func fileSize(for url: URL) -> Int64 {
         var size: Int64 = 0
         cacheQueue.sync {
@@ -94,35 +101,31 @@ public final class VideoCacheManager: @unchecked Sendable {
         return size
     }
 
-    /// 清除指定 URL 的缓存
+    // MARK: - Cleanup
+
     public func clearCache(for url: URL) {
         cacheQueue.async { [self] in
-            let path = cacheFilePath(for: url)
-            try? fileManager.removeItem(atPath: path)
+            try? fileManager.removeItem(atPath: cacheFilePath(for: url))
         }
     }
 
-    /// 清除所有缓存
     public func clearAllCache() {
         cacheQueue.async { [self] in
             if let files = try? fileManager.contentsOfDirectory(atPath: cacheDirectoryURL.path) {
                 for file in files {
-                    let fileURL = cacheDirectoryURL.appendingPathComponent(file)
-                    try? fileManager.removeItem(at: fileURL)
+                    try? fileManager.removeItem(at: cacheDirectoryURL.appendingPathComponent(file))
                 }
             }
-            PlayerLogger.videoCache.info("已清除所有缓存")
         }
     }
 
-    /// 获取缓存总大小（字节）
     public func totalCacheSize() -> UInt64 {
         var total: UInt64 = 0
         cacheQueue.sync {
             if let files = try? fileManager.contentsOfDirectory(atPath: cacheDirectoryURL.path) {
                 for file in files {
-                    let fileURL = cacheDirectoryURL.appendingPathComponent(file)
-                    if let attrs = try? fileManager.attributesOfItem(atPath: fileURL.path),
+                    let path = cacheDirectoryURL.appendingPathComponent(file).path
+                    if let attrs = try? fileManager.attributesOfItem(atPath: path),
                        let size = attrs[.size] as? UInt64 {
                         total += size
                     }
@@ -132,7 +135,6 @@ public final class VideoCacheManager: @unchecked Sendable {
         return total
     }
 
-    /// 缓存目录路径
     public var cacheDirectoryPath: String { cacheDirectoryURL.path }
 
     // MARK: - Private
