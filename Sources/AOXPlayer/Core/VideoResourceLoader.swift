@@ -195,6 +195,7 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
         guard let url = loadingRequest.request.url,
               let originalURL = Self.originalURL(from: url) else { return }
         managers[originalURL.absoluteString]?.removeRequest(loadingRequest)
+        cleanupManagerIfEmpty(for: originalURL)
     }
 }
 

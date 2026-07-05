@@ -369,16 +369,31 @@ public final class VideoPlayerView: UIView {
     /// 保存当前播放进度
     private func saveCurrentProgress() {
         guard let videoId = currentVideoId, !videoId.isEmpty,
-              let item = player?.currentItem,
-              item.duration.isNumeric, item.duration.seconds > 0 else { return }
+              let item = player?.currentItem else { return }
+
+        // fMP4 / DASH 场景下 AVPlayerItem.duration 可能为 nan 或极短值，
+        // 续播保存要复用 readyToPlay 阶段已经校正过的 API 时长。
+        let itemDuration = item.duration.seconds
+        let effectiveDuration: TimeInterval
+        if itemDuration.isFinite, itemDuration > 1.0 {
+            effectiveDuration = itemDuration
+        } else if durationRelay.value.isFinite, durationRelay.value > 1.0 {
+            effectiveDuration = durationRelay.value
+        } else if knownDuration > 1.0 {
+            effectiveDuration = knownDuration
+        } else {
+            return
+        }
+
         let current = item.currentTime().seconds
-        let dur = item.duration.seconds
-        let prog = current / dur
+        guard current.isFinite, current > 0 else { return }
+
+        let prog = current / effectiveDuration
         PlaybackProgressManager.shared.saveProgress(
             videoId: videoId,
             progress: prog,
             currentTime: current,
-            duration: dur
+            duration: effectiveDuration
         )
     }
 
