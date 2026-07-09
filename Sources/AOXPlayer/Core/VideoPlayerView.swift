@@ -295,10 +295,12 @@ public final class VideoPlayerView: UIView {
     private func attemptRetry(for error: Error) -> Bool {
         let now = ProcessInfo.processInfo.systemUptime
 
-        // 冷却期内不重复重试
-        if now - lastErrorTime < Self.retryCooldown, retryCount > 0 {
-            PlayerLogger.player.warning("重试冷却中，跳过")
-            return false
+        // 距上次错误超过冷却期，视为新一轮播放失败，重置重试计数。
+        // 旧逻辑在冷却期(5s)内直接 return false，与 1s/2s/4s 指数退避冲突：
+        // 第 2、3 次重试都落在 5s 冷却窗内被跳过，maxRetryCount=3 实际只会重试 1 次。
+        // 改为"冷却窗外重置计数"，让退避与最大次数都按预期生效。
+        if now - lastErrorTime > Self.retryCooldown {
+            retryCount = 0
         }
         lastErrorTime = now
 
@@ -323,9 +325,11 @@ public final class VideoPlayerView: UIView {
             guard let self, let url = self.currentVideoURL else { return }
             let wasPlaying = self.shouldAutoPlay || self.stateRelay.value.isPlaying
             let videoId = self.currentVideoId
-            // 保留当前 retryCount（setVideoURL 会重置，需要恢复）
+            // 保留 retryCount 与 knownDuration（setVideoURL 会重置二者，需要恢复）。
+            // 不恢复 knownDuration 会导致 DASH/fMP4 重试后 durationRelay=0，进度条与续播失效。
             let savedRetryCount = self.retryCount
-            self.setVideoURL(url, videoId: videoId)
+            let savedKnownDuration = self.knownDuration
+            self.setVideoURL(url, videoId: videoId, knownDuration: savedKnownDuration > 0 ? savedKnownDuration : nil)
             self.retryCount = savedRetryCount
             if wasPlaying {
                 self.shouldAutoPlay = true

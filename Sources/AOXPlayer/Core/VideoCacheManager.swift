@@ -140,7 +140,22 @@ public final class VideoCacheManager: @unchecked Sendable {
     // MARK: - Private
 
     private func cacheFilePath(for url: URL) -> String {
-        let hash = url.absoluteString.hashValue
-        return cacheDirectoryURL.appendingPathComponent("\(UInt(bitPattern: hash)).mp4").path
+        // 使用稳定哈希（FNV-1a）而非 String.hashValue：
+        // Swift 的 String.hashValue 自 4.2 起每次进程启动使用随机种子(SipHash)，
+        // 同一 URL 在两次启动间会算出不同文件名 → 磁盘缓存跨启动永远命中不了，
+        // 只会不断堆积无法复用的文件。FNV-1a 结果稳定，跨启动可复用。
+        let hash = Self.stableHash(url.absoluteString)
+        return cacheDirectoryURL.appendingPathComponent("\(hash).mp4").path
+    }
+
+    /// 稳定的 64-bit FNV-1a 哈希（进程无关，跨启动一致）
+    private static func stableHash(_ string: String) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325  // FNV offset basis
+        let prime: UInt64 = 0x0000_0100_0000_01b3  // FNV prime
+        for byte in string.utf8 {
+            hash ^= UInt64(byte)
+            hash = hash &* prime
+        }
+        return hash
     }
 }
