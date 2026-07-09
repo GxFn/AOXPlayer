@@ -37,6 +37,12 @@ public final class VideoPlayerView: UIView {
     private var knownDuration: TimeInterval = 0
     /// 待恢复的播放时间（秒）
     private var pendingSeekTime: TimeInterval = 0
+    /// 是否从上次位置续播（详情页 true；竖滑 Feed false，每条从头播）
+    private var resumeFromLastPosition = true
+    /// 上次落盘续播进度的 systemUptime，用于播放中节流保存（防止前台崩溃丢进度）
+    private var lastProgressSaveTime: TimeInterval = 0
+    /// 播放中续播进度落盘间隔（秒）
+    private static let progressSaveInterval: TimeInterval = 5.0
 
     // MARK: - Retry State
 
@@ -100,11 +106,11 @@ public final class VideoPlayerView: UIView {
 
     // MARK: - Public Methods
 
-    public func setVideoURLs(videoURL: URL, audioURL: URL?, videoId: String? = nil, knownDuration: TimeInterval? = nil) {
-        setVideoURL(videoURL, videoId: videoId, knownDuration: knownDuration)
+    public func setVideoURLs(videoURL: URL, audioURL: URL?, videoId: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
+        setVideoURL(videoURL, videoId: videoId, knownDuration: knownDuration, resumeFromLastPosition: resumeFromLastPosition)
     }
 
-    public func setVideoURL(_ url: URL, videoId: String? = nil, knownDuration: TimeInterval? = nil) {
+    public func setVideoURL(_ url: URL, videoId: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
         // 保存上一个视频的进度
         saveCurrentProgress()
 
@@ -130,11 +136,13 @@ public final class VideoPlayerView: UIView {
         self.currentVideoURL = url
         self.knownDuration = knownDuration ?? 0
         self.pendingSeekTime = 0
+        self.resumeFromLastPosition = resumeFromLastPosition
+        self.lastProgressSaveTime = 0
         // 切换新视频时重置重试计数
         self.retryCount = 0
 
-        //  恢复播放进度
-        if let vid = videoId, !vid.isEmpty {
+        //  恢复播放进度（仅在允许续播时；Feed 关闭续播则每条从头播，但仍会保存进度供详情页共享）
+        if resumeFromLastPosition, let vid = videoId, !vid.isEmpty {
             let savedTime = PlaybackProgressManager.shared.currentTime(for: vid)
             if savedTime > 1.0 {
                 self.pendingSeekTime = savedTime
@@ -485,6 +493,16 @@ public final class VideoPlayerView: UIView {
             guard duration.isFinite, duration > 0 else { return }
             self.currentTimeRelay.accept(current)
             self.progressRelay.accept(Float(current / duration))
+
+            // 播放中每 5s 节流落盘一次续播进度：原本只在暂停/切视频/切后台时保存，
+            // 前台播放中崩溃会丢当次进度，周期性保存后续播对崩溃也可靠。
+            if self.stateRelay.value.isPlaying {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - self.lastProgressSaveTime >= Self.progressSaveInterval {
+                    self.lastProgressSaveTime = now
+                    self.saveCurrentProgress()
+                }
+            }
         }
     }
 
