@@ -6,10 +6,24 @@ import Combine
 import OSLog
 import AOXFoundationKit
 
+// MARK: - Video Segment
+
+/// 单个播放分段（durl 多段视频的一段）。单段视频就是只有一个 Segment。
+public struct VideoSegment: Sendable {
+    public let url: URL
+    /// 该段时长（秒）。多段播放需要它计算全局时间轴；缺失时多段会降级为只播第一段。
+    public let duration: TimeInterval?
+
+    public init(url: URL, duration: TimeInterval? = nil) {
+        self.url = url
+        self.duration = duration
+    }
+}
+
 // MARK: - Video Player View
 
 /// 视频播放器视图，封装 AVPlayer
-/// 特性：自动播放、缓冲优化、Referer/UA Header 注入、重试逻辑
+/// 特性：自动播放、缓冲优化、Referer/UA Header 注入、重试逻辑、durl 多段顺序衔接
 public final class VideoPlayerView: UIView {
 
     // MARK: - Configuration
@@ -17,28 +31,52 @@ public final class VideoPlayerView: UIView {
     /// 自定义 HTTP Header，宿主 App 可在启动时设置（如 CDN 所需的 Referer / User-Agent）
     public nonisolated(unsafe) static var customHeaders: [String: String] = [:]
 
+    /// 前向缓冲时长（秒）。详情页默认 30s 更抗卡；竖滑 Feed 可调小加快首帧、少浪费被划走视频的流量。
+    public var preferredForwardBufferSeconds: Double = 30.0
+
     // MARK: - Properties
 
     private var player: AVPlayer?
     private var playerLayer: AVPlayerLayer?
     private var playerItemObservation: NSKeyValueObservation?
     private var timeControlObservation: NSKeyValueObservation?
+    /// 观察 AVPlayerLayer.isReadyForDisplay，用于首帧就绪时隐藏封面海报
+    private var layerReadyObservation: NSKeyValueObservation?
     private var timeObserverToken: Any?
     private var resourceLoaders: [VideoResourceLoader] = []
     private var cancellables = Set<AnyCancellable>()
     /// AVPlayerItemDidPlayToEndTime 订阅（每个 item 独立）
     private var endOfItemCancellable: AnyCancellable?
+    /// 已排期的重试（可取消，防止切走视频后仍重载共享播放器）
+    private var retryWorkItem: DispatchWorkItem?
 
     /// 当前视频标识，用于续播
     private var currentVideoId: String?
-    /// 当前视频 URL（用于重试）
+    /// 当前分段 URL（用于重试身份校验）
     private var currentVideoURL: URL?
-    /// API 提供的已知时长（秒），用于 fMP4 时长不可靠时的回退
+    /// API 提供的已知时长（秒，全片总长），用于 fMP4 时长不可靠时的回退
     private var knownDuration: TimeInterval = 0
+
+    // MARK: - Segments（durl 多段）
+
+    /// 当前视频的全部分段（单段视频恒为 1 个）
+    private var segments: [VideoSegment] = []
+    /// 当前播放到第几段
+    private var currentSegmentIndex = 0
+    /// 每段在全局时间轴上的起始秒（累计前缀和），与 segments 等长
+    private var segmentStartOffsets: [TimeInterval] = []
+    private var isMultiSegment: Bool { segments.count > 1 }
+    /// 当前段的全局起始秒
+    private var currentSegmentStart: TimeInterval {
+        currentSegmentIndex < segmentStartOffsets.count ? segmentStartOffsets[currentSegmentIndex] : 0
+    }
     /// 待恢复的播放时间（秒）
     private var pendingSeekTime: TimeInterval = 0
     /// 是否从上次位置续播（详情页 true；竖滑 Feed false，每条从头播）
     private var resumeFromLastPosition = true
+    /// 抑制 Feed 循环重播：pause()（用户暂停/切走）置位，play()/setVideoURL 清除，
+    /// 防止播完的异步循环闭包在用户已暂停或已滑走后仍恢复播放。
+    private var suppressAutoLoop = false
     /// 上次落盘续播进度的 systemUptime，用于播放中节流保存（防止前台崩溃丢进度）
     private var lastProgressSaveTime: TimeInterval = 0
     /// 播放中续播进度落盘间隔（秒）
@@ -82,11 +120,23 @@ public final class VideoPlayerView: UIView {
         return indicator
     }()
 
+    /// 封面海报：起播/缓冲阶段显示，首帧就绪（AVPlayerLayer.isReadyForDisplay）后隐藏，
+    /// 避免不透明黑色 playerLayer 在加载期把封面完全遮成黑屏。宿主用 Kingfisher 给它设图。
+    public let posterImageView: UIImageView = {
+        let iv = UIImageView()
+        iv.contentMode = .scaleAspectFit
+        iv.clipsToBounds = true
+        iv.backgroundColor = .clear
+        iv.isHidden = true
+        return iv
+    }()
+
     // MARK: - Init
 
     public override init(frame: CGRect) {
         super.init(frame: frame)
         backgroundColor = .black
+        addSubview(posterImageView)
         addSubview(loadingIndicator)
         setupNotifications()
     }
@@ -101,20 +151,122 @@ public final class VideoPlayerView: UIView {
     public override func layoutSubviews() {
         super.layoutSubviews()
         playerLayer?.frame = bounds
+        posterImageView.frame = bounds
         loadingIndicator.center = CGPoint(x: bounds.midX, y: bounds.midY)
+    }
+
+    // MARK: - Poster
+
+    /// 海报是否应处于显示态（意图标记，避免淡出动画的异步 completion 抢占随后的 showPoster）
+    private var posterShouldBeVisible = false
+
+    /// 显示封面海报（起播/缓冲期），首帧就绪后自动隐藏
+    public func showPoster() {
+        posterShouldBeVisible = true
+        posterImageView.layer.removeAllAnimations()
+        posterImageView.alpha = 1
+        posterImageView.isHidden = false
+        bringSubviewToFront(posterImageView)
+        bringSubviewToFront(loadingIndicator)
+    }
+
+    /// 隐藏封面海报（首帧已就绪）
+    private func hidePoster() {
+        guard !posterImageView.isHidden, posterShouldBeVisible else { return }
+        posterShouldBeVisible = false
+        UIView.animate(withDuration: 0.2, animations: {
+            self.posterImageView.alpha = 0
+        }, completion: { _ in
+            // 若淡出期间又 showPoster（切到新视频），意图已变为显示，不能再隐藏
+            guard !self.posterShouldBeVisible else {
+                self.posterImageView.alpha = 1
+                return
+            }
+            self.posterImageView.isHidden = true
+            self.posterImageView.alpha = 1
+        })
     }
 
     // MARK: - Public Methods
 
     public func setVideoURLs(videoURL: URL, audioURL: URL?, videoId: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
-        setVideoURL(videoURL, videoId: videoId, knownDuration: knownDuration, resumeFromLastPosition: resumeFromLastPosition)
+        setVideoSegments([VideoSegment(url: videoURL, duration: knownDuration)],
+                         videoId: videoId, knownDuration: knownDuration, resumeFromLastPosition: resumeFromLastPosition)
     }
 
     public func setVideoURL(_ url: URL, videoId: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
+        setVideoSegments([VideoSegment(url: url, duration: knownDuration)],
+                         videoId: videoId, knownDuration: knownDuration, resumeFromLastPosition: resumeFromLastPosition)
+    }
+
+    /// 设置播放分段（durl 多段视频传全部分段，播放器按全局时间轴顺序衔接；单段就传一个）
+    public func setVideoSegments(_ newSegments: [VideoSegment], videoId: String? = nil,
+                                 knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
+        guard !newSegments.isEmpty else { return }
+
         // 保存上一个视频的进度
         saveCurrentProgress()
 
+        // 取消尚未触发的重试，避免切走视频后重试闭包仍重载共享播放器
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+
+        // 起播/缓冲期显示封面海报（覆盖上一条视频的末帧与黑色 layer），首帧就绪后自动隐藏
+        showPoster()
+
         // 轻量清理观察者，但不置空 currentItem（避免 double replaceItem 的 pipeline 重置开销）
+        teardownItemObservers()
+        player?.pause()
+
+        stateRelay.accept(.loading)
+        loadingIndicator.startAnimating()
+
+        // 多段但缺失分段时长时无法建立全局时间轴，降级为只播第一段（与旧行为一致），打日志暴露
+        var effectiveSegments = newSegments
+        if newSegments.count > 1, newSegments.contains(where: { ($0.duration ?? 0) <= 0 }) {
+            PlayerLogger.player.warning("多段视频缺失分段时长，降级为仅播第一段: segments=\(newSegments.count)")
+            effectiveSegments = [newSegments[0]]
+        }
+
+        // 记录当前视频标识与分段信息
+        self.segments = effectiveSegments
+        self.segmentStartOffsets = Self.startOffsets(for: effectiveSegments)
+        self.currentVideoId = videoId
+        // 全片总长：优先 API 的 knownDuration（显式 0 视为缺失，如 timelength=0），
+        // 缺失时用分段时长之和兜底，避免 durationRelay=0 导致进度/seek/续播整体失效
+        let segmentSum = effectiveSegments.compactMap(\.duration).reduce(0, +)
+        let providedDuration = (knownDuration ?? 0) > 0 ? knownDuration : nil
+        self.knownDuration = providedDuration ?? (segmentSum > 0 ? segmentSum : 0)
+        // 复位上一条视频的时间/进度残留：重试逻辑会读 currentTimeRelay 反推断点，
+        // 若不复位，新视频初载失败重试时会拿到上一条视频的时间
+        self.currentTimeRelay.accept(0)
+        self.progressRelay.accept(0)
+        self.pendingSeekTime = 0
+        self.resumeFromLastPosition = resumeFromLastPosition
+        self.lastProgressSaveTime = 0
+        self.suppressAutoLoop = false
+        // 新视频默认自动起播（与历史行为一致；此前依赖 shouldAutoPlay 从不被清除的粘性 true）
+        self.shouldAutoPlay = true
+        // 切换新视频时重置重试计数
+        self.retryCount = 0
+
+        // 恢复播放进度（仅在允许续播时；Feed 关闭续播则每条从头播，但仍会保存进度供详情页共享）。
+        // 续播时间是全局秒，需映射到对应分段 + 段内偏移。
+        var startIndex = 0
+        if resumeFromLastPosition, let vid = videoId, !vid.isEmpty {
+            let savedTime = PlaybackProgressManager.shared.currentTime(for: vid)
+            if savedTime > 1.0 {
+                let (idx, inner) = mapGlobalTime(savedTime)
+                startIndex = idx
+                self.pendingSeekTime = inner
+            }
+        }
+
+        loadSegment(at: startIndex)
+    }
+
+    /// 拆除当前 item 的观察者与 loader（不动 player/layer）
+    private func teardownItemObservers() {
         removePeriodicTimeObserver()
         endOfItemCancellable?.cancel()
         endOfItemCancellable = nil
@@ -122,43 +274,65 @@ public final class VideoPlayerView: UIView {
         playerItemObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
-        player?.pause()
         for loader in resourceLoaders {
             loader.invalidate()
         }
         resourceLoaders.removeAll()
+    }
 
-        stateRelay.accept(.loading)
-        loadingIndicator.startAnimating()
+    /// 装载指定分段并应用到播放器。段内起播位置由 pendingSeekTime（段内秒）控制。
+    private func loadSegment(at index: Int) {
+        guard index >= 0, index < segments.count else { return }
+        currentSegmentIndex = index
+        let segment = segments[index]
+        currentVideoURL = segment.url
 
-        // 记录当前视频标识和 URL
-        self.currentVideoId = videoId
-        self.currentVideoURL = url
-        self.knownDuration = knownDuration ?? 0
-        self.pendingSeekTime = 0
-        self.resumeFromLastPosition = resumeFromLastPosition
-        self.lastProgressSaveTime = 0
-        // 切换新视频时重置重试计数
-        self.retryCount = 0
-
-        //  恢复播放进度（仅在允许续播时；Feed 关闭续播则每条从头播，但仍会保存进度供详情页共享）
-        if resumeFromLastPosition, let vid = videoId, !vid.isEmpty {
-            let savedTime = PlaybackProgressManager.shared.currentTime(for: vid)
-            if savedTime > 1.0 {
-                self.pendingSeekTime = savedTime
-            }
-        }
+        // 稳定缓存 key：业务身份 + 段号（同一 loader 只服务一个分段 URL，段间互不串写）
+        let cacheKey = (currentVideoId?.isEmpty == false) ? "\(currentVideoId!)#s\(index)" : nil
 
         // 自定义 scheme + resource loader 注入 CDN Header（Referer/UA）
-        let loader = VideoResourceLoader(headers: Self.customHeaders)
-        let asset = makeAsset(from: url, loader: loader)
-        self.resourceLoaders = [loader]
+        let loader = VideoResourceLoader(headers: Self.customHeaders, cacheKey: cacheKey)
+        let asset = makeAsset(from: segment.url, loader: loader)
+        resourceLoaders = [loader]
 
         let item = AVPlayerItem(asset: asset)
         applyPlayerItem(item)
     }
 
+    /// 切换到指定分段（段间衔接 / 跨段 seek / 当前段重试），innerSeek 为段内起播秒
+    private func advanceToSegment(_ index: Int, innerSeek: TimeInterval, autoplay: Bool) {
+        guard index >= 0, index < segments.count else { return }
+        teardownItemObservers()
+        player?.pause()
+        pendingSeekTime = innerSeek
+        shouldAutoPlay = autoplay
+        loadingIndicator.startAnimating()
+        loadSegment(at: index)
+    }
+
+    /// 全局秒 → (分段下标, 段内秒)
+    private func mapGlobalTime(_ globalTime: TimeInterval) -> (index: Int, inner: TimeInterval) {
+        guard isMultiSegment else { return (0, globalTime) }
+        var idx = 0
+        for (i, start) in segmentStartOffsets.enumerated() where start <= globalTime {
+            idx = i
+        }
+        return (idx, max(0, globalTime - segmentStartOffsets[idx]))
+    }
+
+    /// 分段起始偏移（前缀和）
+    private static func startOffsets(for segments: [VideoSegment]) -> [TimeInterval] {
+        var offsets: [TimeInterval] = []
+        var acc: TimeInterval = 0
+        for seg in segments {
+            offsets.append(acc)
+            acc += seg.duration ?? 0
+        }
+        return offsets
+    }
+
     public func play() {
+        suppressAutoLoop = false
         // item 未 ready 时不真正播放，仅标记自动播放——readyToPlay 后由 observer 接管
         guard player?.currentItem?.status == .readyToPlay else {
             shouldAutoPlay = true
@@ -169,6 +343,12 @@ public final class VideoPlayerView: UIView {
     }
 
     public func pause() {
+        // 用户暂停/切走：抑制随后可能到达的 Feed 循环重播，并清除自动起播意图。
+        // 多段衔接/循环会重载 item，若不清 shouldAutoPlay，新段 readyToPlay 会自动 play()
+        // 把用户在加载窗口内的暂停无声覆盖（甚至在 Feed 切条后于新封面下播出旧视频声音）。
+        // 新视频起播不受影响：setVideoSegments 显式置回 true，play() 也会置回 true。
+        suppressAutoLoop = true
+        shouldAutoPlay = false
         player?.pause()
         if stateRelay.value.isPlaying {
             stateRelay.accept(.paused)
@@ -188,37 +368,85 @@ public final class VideoPlayerView: UIView {
 
     /// 清理当前 item 的观察和资源，但保留 player/layer 供下一个视频复用
     private func cleanupCurrentItem() {
-        removePeriodicTimeObserver()
-        endOfItemCancellable?.cancel()
-        endOfItemCancellable = nil
-        playerItemObservation?.invalidate()
-        playerItemObservation = nil
-        timeControlObservation?.invalidate()
-        timeControlObservation = nil
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
+        teardownItemObservers()
+        layerReadyObservation?.invalidate()
+        layerReadyObservation = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
-        for loader in resourceLoaders {
-            loader.invalidate()
-        }
-        resourceLoaders.removeAll()
         currentVideoId = nil
         currentVideoURL = nil
         knownDuration = 0
         pendingSeekTime = 0
+        segments = []
+        segmentStartOffsets = []
+        currentSegmentIndex = 0
         progressRelay.accept(0)
         currentTimeRelay.accept(0)
         loadingIndicator.stopAnimating()
     }
 
     public func seek(to progress: Float) {
-        guard let duration = player?.currentItem?.duration,
-              duration.isNumeric else { return }
-        let time = CMTime(seconds: Double(progress) * duration.seconds, preferredTimescale: 600)
+        // 与显示/保存一致，用校正后的有效时长而非原始 item.duration。
+        // fMP4/DASH 下 item.duration 可能是 nan（isNumeric=false），旧实现直接 return，
+        // 导致进度条“能看不能拖”——显示走 durationRelay 正常、seek 却失效。
+        guard let item = player?.currentItem, let duration = effectiveDuration(), duration > 1.0 else { return }
+        let globalTarget = Double(progress) * duration
+
+        // 多段：目标落在其它段时需切段再段内 seek。
+        // autoplay 取意图（pause() 已会清 shouldAutoPlay）：初始加载中跨段拖动不丢起播意图，
+        // 暂停中拖动跨段后保持暂停（与单段 seek 行为一致）。
+        if isMultiSegment {
+            let (idx, inner) = mapGlobalTime(globalTarget)
+            if idx != currentSegmentIndex {
+                advanceToSegment(idx, innerSeek: inner, autoplay: shouldAutoPlay || stateRelay.value.isPlaying)
+                return
+            }
+            // 当前段还在加载（跨段切换/初载中）：不能直接 seek，改写 pendingSeekTime，
+            // 否则 readyToPlay 时残留的旧 pending 目标会把这次拖动回跳覆盖
+            if item.status != .readyToPlay {
+                pendingSeekTime = inner
+                return
+            }
+            let time = CMTime(seconds: inner, preferredTimescale: 600)
+            let tolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
+            player?.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance)
+            return
+        }
+
+        // 单段：item 未就绪时同样改写 pendingSeekTime（避免与续播 pending 目标互相覆盖）
+        if item.status != .readyToPlay {
+            pendingSeekTime = globalTarget
+            return
+        }
+        let time = CMTime(seconds: globalTarget, preferredTimescale: 600)
         let tolerance = CMTime(seconds: 0.1, preferredTimescale: 600)
         player?.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance)
     }
 
     // MARK: - Private
+
+    /// 统一的有效时长解析：item.duration（可信时）→ durationRelay（API 修正）→ knownDuration。
+    /// fMP4/DASH 的 item.duration 常为 nan，seek/保存/显示都必须走同一套回退，避免不一致。
+    /// 多段视频的 item.duration 只是当前段时长，必须用全片总长（knownDuration/durationRelay）。
+    private func effectiveDuration() -> TimeInterval? {
+        if isMultiSegment {
+            if knownDuration > 1.0 { return knownDuration }
+            if durationRelay.value.isFinite, durationRelay.value > 1.0 { return durationRelay.value }
+            return nil
+        }
+        if let itemDur = player?.currentItem?.duration.seconds, itemDur.isFinite, itemDur > 1.0 {
+            return itemDur
+        }
+        if durationRelay.value.isFinite, durationRelay.value > 1.0 {
+            return durationRelay.value
+        }
+        if knownDuration > 1.0 {
+            return knownDuration
+        }
+        return nil
+    }
 
     private func makeAsset(from url: URL, loader: VideoResourceLoader) -> AVURLAsset {
         // 与 BiliDemo 一致：durl 模式下不需要精确时长解析
@@ -232,8 +460,8 @@ public final class VideoPlayerView: UIView {
     }
 
     private func applyPlayerItem(_ item: AVPlayerItem) {
-        // 与 BiliDemo 一致：30s 前向缓冲
-        item.preferredForwardBufferDuration = 30.0
+        // 前向缓冲：详情页 30s 抗卡，Feed 可调小加快首帧、少浪费流量
+        item.preferredForwardBufferDuration = preferredForwardBufferSeconds
         item.audioTimePitchAlgorithm = .lowQualityZeroLatency
 
         // 先注册 KVO，再设置 item——避免 readyToPlay 在 KVO 注册前发生
@@ -250,6 +478,7 @@ public final class VideoPlayerView: UIView {
             layer.frame = bounds
             self.layer.insertSublayer(layer, at: 0)
             self.playerLayer = layer
+            observeLayerReadyForDisplay(layer)
         }
         // 让系统管理缓冲和 stall，避免纯视频流反复卡顿
         player?.automaticallyWaitsToMinimizeStalling = true
@@ -276,11 +505,44 @@ public final class VideoPlayerView: UIView {
     }
 
     private func playerDidFinish(_ notification: Notification) {
-        stateRelay.accept(.finished)
-        // 播放完成时清除续播记录（已看完）
-        if let videoId = currentVideoId, !videoId.isEmpty {
-            PlaybackProgressManager.shared.clearProgress(for: videoId)
-            PlayerLogger.player.info("播放完成，清除续播记录: \(videoId)")
+        // 用 ObjectIdentifier（Sendable）而非直接捕获 AVPlayerItem（非 Sendable）跨越 async
+        let finishedItemId = (notification.object as? AVPlayerItem).map { ObjectIdentifier($0) }
+        // AVPlayerItemDidPlayToEndTime 可能在非主线程投递，UI/relay 更新与 seek 统一切回主线程
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            // 只处理仍是当前 item 的完成事件（切走/换视频后旧 item 的完成事件忽略）
+            guard self.player?.currentItem.map({ ObjectIdentifier($0) }) == finishedItemId else { return }
+
+            // 多段视频：当前段播完且还有后续段 → 顺序衔接下一段（这是片中，不是片尾）
+            if self.isMultiSegment, self.currentSegmentIndex + 1 < self.segments.count {
+                PlayerLogger.player.info("分段播完，衔接下一段: \(self.currentSegmentIndex + 1)/\(self.segments.count)")
+                self.advanceToSegment(self.currentSegmentIndex + 1, innerSeek: 0, autoplay: true)
+                return
+            }
+
+            // 竖滑 Feed（不续播场景）：播完自动循环重播，符合抖音式体验；
+            // 但若用户已暂停或已切走（suppressAutoLoop），则不恢复播放。
+            if !self.resumeFromLastPosition {
+                guard !self.suppressAutoLoop else { return }
+                // 多段视频循环要回到第 0 段（seek(.zero) 只会回到最后一段的开头）
+                if self.isMultiSegment {
+                    self.advanceToSegment(0, innerSeek: 0, autoplay: true)
+                    return
+                }
+                self.player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
+                    guard let self, !self.suppressAutoLoop,
+                          self.player?.currentItem.map({ ObjectIdentifier($0) }) == finishedItemId else { return }
+                    self.player?.play()
+                }
+                self.stateRelay.accept(.playing)
+                return
+            }
+            // 详情页：一次性播放完成，清除续播记录（已看完）
+            self.stateRelay.accept(.finished)
+            if let videoId = self.currentVideoId, !videoId.isEmpty {
+                PlaybackProgressManager.shared.clearProgress(for: videoId)
+                PlayerLogger.player.info("播放完成，清除续播记录: \(videoId)")
+            }
         }
     }
 
@@ -329,20 +591,34 @@ public final class VideoPlayerView: UIView {
         let delay = pow(2.0, Double(retryCount - 1))
         PlayerLogger.player.info("准备重试 \(self.retryCount)/\(Self.maxRetryCount)，延迟 \(delay, format: .fixed(precision: 0))s")
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self, let url = self.currentVideoURL else { return }
-            let wasPlaying = self.shouldAutoPlay || self.stateRelay.value.isPlaying
-            let videoId = self.currentVideoId
-            // 保留 retryCount 与 knownDuration（setVideoURL 会重置二者，需要恢复）。
-            // 不恢复 knownDuration 会导致 DASH/fMP4 重试后 durationRelay=0，进度条与续播失效。
-            let savedRetryCount = self.retryCount
-            let savedKnownDuration = self.knownDuration
-            self.setVideoURL(url, videoId: videoId, knownDuration: savedKnownDuration > 0 ? savedKnownDuration : nil)
-            self.retryCount = savedRetryCount
-            if wasPlaying {
-                self.shouldAutoPlay = true
+        // 捕获排期时的视频身份；触发时若共享播放器已切到别的视频/别的分段则丢弃本次重试。
+        let scheduledURL = currentVideoURL
+        let scheduledVideoId = currentVideoId
+        let scheduledSegmentIndex = currentSegmentIndex
+        let work = DispatchWorkItem { [weak self] in
+            guard let self,
+                  self.currentVideoURL == scheduledURL,
+                  self.currentVideoId == scheduledVideoId,
+                  self.currentSegmentIndex == scheduledSegmentIndex else {
+                PlayerLogger.player.info("重试触发时视频已切换，丢弃")
+                return
             }
+            let wasPlaying = self.shouldAutoPlay || self.stateRelay.value.isPlaying
+            // 重载当前分段（不走 setVideoSegments 全量入口：保留 segments/knownDuration/retryCount）。
+            // 断点优先级：未消费的 pendingSeekTime（初载失败时续播/seek 目标还没生效）
+            // > 最近播放时间反推（已播过一段时间后失败）。
+            let inner: TimeInterval
+            if self.pendingSeekTime > 0 {
+                inner = self.pendingSeekTime
+            } else {
+                inner = max(0, self.currentTimeRelay.value - self.currentSegmentStart)
+            }
+            self.showPoster()
+            self.stateRelay.accept(.loading)
+            self.advanceToSegment(scheduledSegmentIndex, innerSeek: inner, autoplay: wasPlaying)
         }
+        retryWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
         return true
     }
 
@@ -380,32 +656,24 @@ public final class VideoPlayerView: UIView {
     /// 保存当前播放进度到 PlaybackProgressManager
     /// 保存当前播放进度
     private func saveCurrentProgress() {
-        guard let videoId = currentVideoId, !videoId.isEmpty,
-              let item = player?.currentItem else { return }
-
         // fMP4 / DASH 场景下 AVPlayerItem.duration 可能为 nan 或极短值，
-        // 续播保存要复用 readyToPlay 阶段已经校正过的 API 时长。
-        let itemDuration = item.duration.seconds
-        let effectiveDuration: TimeInterval
-        if itemDuration.isFinite, itemDuration > 1.0 {
-            effectiveDuration = itemDuration
-        } else if durationRelay.value.isFinite, durationRelay.value > 1.0 {
-            effectiveDuration = durationRelay.value
-        } else if knownDuration > 1.0 {
-            effectiveDuration = knownDuration
-        } else {
-            return
-        }
+        // 续播保存复用统一的 effectiveDuration()（readyToPlay 阶段已校正的 API 时长）。
+        guard let videoId = currentVideoId, !videoId.isEmpty,
+              let item = player?.currentItem,
+              let dur = effectiveDuration() else { return }
 
-        let current = item.currentTime().seconds
-        guard current.isFinite, current > 0 else { return }
+        // 多段视频：保存全局时间（段全局起点 + 段内时间），恢复时再映射回段+段内偏移
+        let inner = item.currentTime().seconds
+        guard inner.isFinite else { return }
+        let current = currentSegmentStart + inner
+        guard current > 0 else { return }
 
-        let prog = current / effectiveDuration
+        let prog = current / dur
         PlaybackProgressManager.shared.saveProgress(
             videoId: videoId,
             progress: prog,
             currentTime: current,
-            duration: effectiveDuration
+            duration: dur
         )
     }
 
@@ -422,10 +690,13 @@ public final class VideoPlayerView: UIView {
             DispatchQueue.main.async {
                 switch item.status {
                 case .readyToPlay:
-                    // fMP4 的 item.duration 可能为 nan/0/极短值，优先使用 API 提供的时长
+                    // fMP4 的 item.duration 可能为 nan/0/极短值，优先使用 API 提供的时长；
+                    // 多段视频的 item.duration 只是当前段长，durationRelay 必须是全片总长。
                     let itemDur = item.duration.seconds
                     let effectiveDuration: TimeInterval
-                    if itemDur.isFinite, itemDur > 1.0 {
+                    if self.isMultiSegment {
+                        effectiveDuration = self.knownDuration
+                    } else if itemDur.isFinite, itemDur > 1.0 {
                         effectiveDuration = itemDur
                     } else if self.knownDuration > 0 {
                         effectiveDuration = self.knownDuration
@@ -471,6 +742,7 @@ public final class VideoPlayerView: UIView {
                 switch player.timeControlStatus {
                 case .playing:
                     self.loadingIndicator.stopAnimating()
+                    self.hidePoster() // 兜底：真正开始播放即隐藏封面海报
                     self.stateRelay.accept(.playing)
                 case .waitingToPlayAtSpecifiedRate:
                     self.loadingIndicator.startAnimating()
@@ -483,11 +755,22 @@ public final class VideoPlayerView: UIView {
         }
     }
 
+    /// 观察首帧是否就绪，就绪后隐藏封面海报（避免加载期不透明黑色 layer 造成黑屏）
+    private func observeLayerReadyForDisplay(_ layer: AVPlayerLayer) {
+        // 只捕获 Sendable 的 Bool（change.newValue），不要把 AVPlayerLayer 送进 main.async（Swift6 数据竞争）
+        layerReadyObservation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, change in
+            let ready = change.newValue ?? false
+            guard ready else { return }
+            DispatchQueue.main.async { self?.hidePoster() }
+        }
+    }
+
     private func addPeriodicTimeObserver() {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserverToken = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
             guard let self else { return }
-            let current = time.seconds
+            // 多段视频：全局时间 = 当前段全局起点 + 段内时间
+            let current = self.currentSegmentStart + time.seconds
             // 优先使用 durationRelay（已包含 API 修正时长）
             let duration = self.durationRelay.value
             guard duration.isFinite, duration > 0 else { return }

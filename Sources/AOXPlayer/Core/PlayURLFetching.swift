@@ -7,14 +7,30 @@ import Foundation
 /// AOXPlayer 只保存播放器需要的最小字段，不依赖业务侧的 Networking 模型。
 /// videoURL 必须存在；audioURL 和 knownDuration 用于兼容 DASH 音视频分流和 fMP4 时长回退。
 public struct PreloadedPlaybackSource: Sendable {
+    /// 单个播放分段（durl 多段视频的一段）
+    public struct Segment: Sendable {
+        public let url: String
+        /// 该段时长（秒），可能缺失
+        public let duration: TimeInterval?
+
+        public init(url: String, duration: TimeInterval?) {
+            self.url = url
+            self.duration = duration
+        }
+    }
+
     public let videoURL: String
     public let audioURL: String?
     public let knownDuration: TimeInterval?
+    /// 全部播放分段。durl 多段视频 >1；缺省视为单段 videoURL。
+    public let segments: [Segment]
 
-    public init(videoURL: String, audioURL: String? = nil, knownDuration: TimeInterval? = nil) {
+    public init(videoURL: String, audioURL: String? = nil, knownDuration: TimeInterval? = nil,
+                segments: [Segment] = []) {
         self.videoURL = videoURL
         self.audioURL = audioURL
         self.knownDuration = knownDuration
+        self.segments = segments.isEmpty ? [Segment(url: videoURL, duration: knownDuration)] : segments
     }
 }
 

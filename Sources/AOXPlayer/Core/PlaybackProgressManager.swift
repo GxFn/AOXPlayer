@@ -17,12 +17,19 @@ public final class PlaybackProgressManager: @unchecked Sendable {
     private let progressKey = "AOXVideoPlaybackProgress"
     private let currentTimeKey = "AOXVideoPlaybackCurrentTime"
     private let durationKey = "AOXVideoPlaybackDuration"
+    private let updatedAtKey = "AOXVideoPlaybackUpdatedAt"
+
+    /// 条目上限：超过后按最后更新时间淘汰最旧的一批（防止 UserDefaults 字典无限增长）
+    private let maxEntries = 300
+    private let evictBatch = 60
 
     private let queue = DispatchQueue(label: "com.aoxkit.playback-progress", attributes: .concurrent)
 
     private var progressCache: [String: Double] = [:]
     private var currentTimeCache: [String: Double] = [:]
     private var durationCache: [String: Double] = [:]
+    /// videoId → 最后更新的 Unix 时间戳（LRU 淘汰依据）
+    private var updatedAtCache: [String: Double] = [:]
 
     private init() {
         loadFromDefaults()
@@ -50,7 +57,31 @@ public final class PlaybackProgressManager: @unchecked Sendable {
             self.progressCache[videoId] = progress
             self.currentTimeCache[videoId] = currentTime
             self.durationCache[videoId] = duration
+            self.updatedAtCache[videoId] = Date().timeIntervalSince1970
+            self.evictIfNeeded(protecting: videoId)
             self.persistToDefaults()
+        }
+    }
+
+    /// 在 barrier 块内调用：条目超上限时淘汰一批。
+    /// 顺序：先淘汰无时间戳的历史遗留条目（升级前写入、最不可信），再按最后更新时间从旧到新；
+    /// 永不淘汰本次刚保存的条目——否则存量老数据 ≥ 上限时，刚存的进度会被立即删掉，续播永久失效。
+    private func evictIfNeeded(protecting protectedId: String) {
+        guard progressCache.count > maxEntries else { return }
+
+        let legacy = progressCache.keys.filter { updatedAtCache[$0] == nil && $0 != protectedId }
+        let timestamped = updatedAtCache
+            .filter { $0.key != protectedId }
+            .sorted { $0.value < $1.value }
+            .map(\.key)
+
+        let needed = (progressCache.count - maxEntries) + evictBatch
+        let victims = (legacy + timestamped).prefix(needed)
+        for key in victims {
+            progressCache.removeValue(forKey: key)
+            currentTimeCache.removeValue(forKey: key)
+            durationCache.removeValue(forKey: key)
+            updatedAtCache.removeValue(forKey: key)
         }
     }
 
@@ -80,6 +111,7 @@ public final class PlaybackProgressManager: @unchecked Sendable {
             self.progressCache.removeValue(forKey: videoId)
             self.currentTimeCache.removeValue(forKey: videoId)
             self.durationCache.removeValue(forKey: videoId)
+            self.updatedAtCache.removeValue(forKey: videoId)
             self.persistToDefaults()
         }
     }
@@ -91,6 +123,7 @@ public final class PlaybackProgressManager: @unchecked Sendable {
             self.progressCache.removeAll()
             self.currentTimeCache.removeAll()
             self.durationCache.removeAll()
+            self.updatedAtCache.removeAll()
             self.persistToDefaults()
         }
     }
@@ -109,6 +142,7 @@ public final class PlaybackProgressManager: @unchecked Sendable {
         progressCache = (defaults.dictionary(forKey: progressKey) as? [String: Double]) ?? [:]
         currentTimeCache = (defaults.dictionary(forKey: currentTimeKey) as? [String: Double]) ?? [:]
         durationCache = (defaults.dictionary(forKey: durationKey) as? [String: Double]) ?? [:]
+        updatedAtCache = (defaults.dictionary(forKey: updatedAtKey) as? [String: Double]) ?? [:]
     }
 
     /// 在 barrier 块内调用，无需额外同步
@@ -117,5 +151,6 @@ public final class PlaybackProgressManager: @unchecked Sendable {
         defaults.set(progressCache, forKey: progressKey)
         defaults.set(currentTimeCache, forKey: currentTimeKey)
         defaults.set(durationCache, forKey: durationKey)
+        defaults.set(updatedAtCache, forKey: updatedAtKey)
     }
 }

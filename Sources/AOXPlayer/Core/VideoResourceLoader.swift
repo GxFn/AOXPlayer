@@ -3,6 +3,14 @@ import UniformTypeIdentifiers
 import OSLog
 import AOXFoundationKit
 
+// MARK: - HTTP Status Error
+
+/// CDN 返回非 2xx 状态时用于让 AVAssetResourceLoadingRequest 以错误结束
+struct HTTPStatusError: Error, LocalizedError {
+    let statusCode: Int
+    var errorDescription: String? { "HTTP \(statusCode)" }
+}
+
 // MARK: - Video Resource Loader
 
 /// 视频资源加载器，通过自定义 URL Scheme 拦截 AVPlayer 请求并注入 HTTP Header
@@ -38,6 +46,12 @@ final class VideoResourceLoader: NSObject {
     // MARK: - Properties (delegateQueue-only)
 
     private let headers: [String: String]
+    /// 业务侧稳定缓存 key（如 `bvid#s0`）。CDN 直链带时效签名，用 URL 做 key 跨会话
+    /// 永远命中不了；稳定 key 让磁盘缓存真正可跨启动复用。nil 时回退 URL.path 哈希。
+    private let cacheKey: String?
+    /// 首个使用 cacheKey 的 URL（防御：同一 loader 出现第二个不同 URL 时不得共用 key，
+    /// 否则两个资源的字节会写进同一缓存文件造成串号）
+    private var primaryURLString: String?
     private var session: URLSession!
     private var managers: [String: VideoResourceRequestManager] = [:]
     private var taskToManager: [Int: VideoResourceRequestManager] = [:]
@@ -48,14 +62,26 @@ final class VideoResourceLoader: NSObject {
     // MARK: - Init
 
     init(headers: [String: String] = VideoResourceLoader.defaultHeaders,
+         cacheKey: String? = nil,
          sessionFactory: SessionFactory? = nil) {
         self.headers = headers
+        self.cacheKey = cacheKey
         super.init()
 
         let opQueue = OperationQueue()
         opQueue.underlyingQueue = delegateQueue
         opQueue.maxConcurrentOperationCount = 1
         session = (sessionFactory ?? Self.makeDefaultSession)(self, opQueue)
+    }
+
+    // MARK: - Cache Key (delegateQueue-only)
+
+    /// 该 URL 使用的缓存 key：首个 URL 用业务 cacheKey，其余（防御分支）退回 URL 稳定哈希
+    private func storageKey(for url: URL) -> String {
+        guard let cacheKey else { return VideoCacheManager.stableKey(for: url) }
+        let urlString = url.absoluteString
+        if primaryURLString == nil { primaryURLString = urlString }
+        return primaryURLString == urlString ? cacheKey : VideoCacheManager.stableKey(for: url)
     }
 
     // MARK: - URL Conversion
@@ -111,17 +137,34 @@ final class VideoResourceLoader: NSObject {
 
     private func serveCacheHit(
         _ loadingRequest: AVAssetResourceLoadingRequest,
-        originalURL: URL,
+        key: String,
         offset: Int64,
         length: Int64
     ) -> Bool {
-        // 首次请求（带 contentInformationRequest）必须走 HTTP 获取准确的 contentLength
-        guard loadingRequest.contentInformationRequest == nil else { return false }
+        // 首个请求带 contentInformationRequest：只有边车 meta 记录了权威 totalLength
+        // （来自此前 206 的 Content-Range）时才可离线填充；否则必须走 HTTP 获取。
+        var metaForInfo: (totalLength: Int64, contentType: String?)?
+        if loadingRequest.contentInformationRequest != nil {
+            guard let meta = cacheManager.contentInfo(forKey: key) else { return false }
+            metaForInfo = meta
+        }
 
         guard length > 0,
-              cacheManager.hasCachedData(for: originalURL, offset: offset, length: Int(length)),
-              let cached = cacheManager.readData(for: originalURL, offset: offset, length: Int(length)),
+              cacheManager.hasCachedData(key: key, offset: offset, length: Int(length)),
+              let cached = cacheManager.readData(key: key, offset: offset, length: Int(length)),
               !cached.isEmpty else { return false }
+
+        if let info = loadingRequest.contentInformationRequest, let meta = metaForInfo {
+            let mime = meta.contentType ?? "video/mp4"
+            if let utType = UTType(mimeType: mime), utType.conforms(to: .audiovisualContent) {
+                info.contentType = utType.identifier
+            } else {
+                info.contentType = UTType.mpeg4Movie.identifier
+            }
+            info.contentLength = meta.totalLength
+            info.isByteRangeAccessSupported = true
+            PlayerLogger.resourceLoader.info("离线起播：contentInfo 由缓存 meta 填充, key=\(key)")
+        }
 
         loadingRequest.dataRequest?.respond(with: cached)
         loadingRequest.finishLoading()
@@ -179,7 +222,7 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
             } else {
                 length = Int64(dr.requestedLength)
             }
-            if serveCacheHit(loadingRequest, originalURL: originalURL, offset: offset, length: length) {
+            if serveCacheHit(loadingRequest, key: storageKey(for: originalURL), offset: offset, length: length) {
                 return true
             }
         }
@@ -212,6 +255,28 @@ extension VideoResourceLoader: URLSessionDataDelegate {
         guard let mgr = resolveManager(for: dataTask),
               mgr.isCurrentTask(dataTask.taskIdentifier) else {
             completionHandler(.cancel)
+            return
+        }
+        // 校验 HTTP 状态：403/404/416 等错误页绝不能被当作视频字节分发给 AVPlayer 或写入缓存。
+        // 取消该 task 并显式让 loadingRequest 以错误结束（否则 AVPlayer 会一直等），触发上层重试。
+        if let http = response as? HTTPURLResponse, http.statusCode >= 400 {
+            PlayerLogger.resourceLoader.error("HTTP \(http.statusCode)，拒绝作为视频数据: \(mgr.url.lastPathComponent)")
+            // 416（Range 越界）说明缓存 meta 里的 totalLength 已过期（内容变短/换码）。
+            // 若不修复，离线填充会一直用旧 total → 越界请求 → 416 → 失败，跨重试跨启动死循环。
+            // 用 416 响应的 "Content-Range: bytes */T_new" 修正 total（storeContentInfo 的
+            // 长度不一致分支会顺带作废旧数据），拿不到就整体清掉该缓存。
+            if http.statusCode == 416 {
+                let key = storageKey(for: mgr.url)
+                if let range = http.value(forHTTPHeaderField: "Content-Range"),
+                   let totalStr = range.split(separator: "/").last,
+                   let total = Int64(totalStr), total > 0 {
+                    cacheManager.storeContentInfo(totalLength: total, contentType: nil, forKey: key)
+                } else {
+                    cacheManager.clearCache(key: key)
+                }
+            }
+            completionHandler(.cancel)
+            mgr.handleCompletion(error: HTTPStatusError(statusCode: http.statusCode))
             return
         }
         mgr.handleResponse(response)
@@ -248,6 +313,13 @@ extension VideoResourceLoader: VideoResourceRequestManagerDelegate {
 
     func requestManager(_ manager: VideoResourceRequestManager, didReceive response: URLResponse) {
         guard let http = response as? HTTPURLResponse else { return }
+        // 记录权威 totalLength/mime 到缓存 meta：下次同视频全缓存时可离线起播；
+        // total 变化时 storeContentInfo 内部会作废旧缓存（内容已变）。
+        if let range = http.value(forHTTPHeaderField: "Content-Range"),
+           let totalStr = range.split(separator: "/").last,
+           let total = Int64(totalStr), total > 0 {
+            cacheManager.storeContentInfo(totalLength: total, contentType: http.mimeType, forKey: storageKey(for: manager.url))
+        }
         for lr in manager.loadingRequests where !lr.isFinished && !lr.isCancelled {
             fillContentInfo(lr, from: http)
         }
@@ -293,7 +365,8 @@ extension VideoResourceLoader: VideoResourceRequestManagerDelegate {
         }
 
         for lr in finished { manager.removeRequest(lr) }
-        cacheManager.writeData(data, for: manager.url, offset: offset)
+        // 稳定 key 稀疏写入：seek 后的中段/尾段也能落盘，跨会话可复用
+        cacheManager.writeData(data, key: storageKey(for: manager.url), offset: offset)
     }
 
     func requestManager(_ manager: VideoResourceRequestManager, didCompleteWithError error: Error?) {

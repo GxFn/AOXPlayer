@@ -118,8 +118,14 @@ final class VideoResourceRequestManager {
     func isCurrentTask(_ taskId: Int) -> Bool { taskId == currentTaskId }
 
     func handleResponse(_ response: URLResponse) {
-        if httpResponse == nil, let http = response as? HTTPURLResponse {
-            httpResponse = http
+        if let http = response as? HTTPURLResponse {
+            if httpResponse == nil { httpResponse = http }
+            // 我们总是带 Range 请求；若服务器忽略 Range 返回 200（而非 206），
+            // body 是从 0 开始的完整资源，需把 receivedOffset 校正为 0，
+            // 否则后续字节会按错误偏移分发/写缓存，造成 seek 数据错位与缓存污染。
+            if http.statusCode == 200 {
+                receivedOffset = 0
+            }
         }
         delegate?.requestManager(self, didReceive: response)
     }
