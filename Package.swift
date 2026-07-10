@@ -23,5 +23,10 @@ let package = Package(
             ],
             path: "Sources/AOXPlayer"
         ),
+        .testTarget(
+            name: "AOXPlayerTests",
+            dependencies: ["AOXPlayer"],
+            path: "Tests/AOXPlayerTests"
+        ),
     ]
 )

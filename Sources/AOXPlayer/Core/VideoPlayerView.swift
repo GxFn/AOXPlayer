@@ -20,6 +20,24 @@ public struct VideoSegment: Sendable {
     }
 }
 
+/// 播放 item 的单调代次门。
+///
+/// KVO、seek completion 和延迟重试都可能在 item 已切换后才回到主线程；每次拆除或装载 item
+/// 都推进代次，旧闭包只能携带旧值，因此可以在不持有 AVFoundation 非 Sendable 对象的前提下拒绝迟到结果。
+struct PlayerLoadGenerationState: Sendable {
+    private(set) var current: UInt64 = 0
+
+    @discardableResult
+    mutating func advance() -> UInt64 {
+        current &+= 1
+        return current
+    }
+
+    func accepts(_ generation: UInt64) -> Bool {
+        current == generation
+    }
+}
+
 // MARK: - Video Player View
 
 /// 视频播放器视图，封装 AVPlayer
@@ -49,6 +67,9 @@ public final class VideoPlayerView: UIView {
     private var endOfItemCancellable: AnyCancellable?
     /// 已排期的重试（可取消，防止切走视频后仍重载共享播放器）
     private var retryWorkItem: DispatchWorkItem?
+
+    /// 当前 item/load 代次。只在主线程推进；异步回调携带值副本回来校验。
+    private var loadGeneration = PlayerLoadGenerationState()
 
     /// 当前视频标识，用于续播
     private var currentVideoId: String?
@@ -92,6 +113,33 @@ public final class VideoPlayerView: UIView {
     private var lastErrorTime: TimeInterval = 0
     /// 重试冷却时间（秒）
     private static let retryCooldown: TimeInterval = 5.0
+
+    /// 从 KVO 回调线程提取出的 Sendable 快照，避免把 AVPlayerItem / Error 跨队列捕获。
+    private enum PlayerItemStatusSnapshot: Sendable {
+        case ready(duration: TimeInterval)
+        case failed(PlayerItemFailure?)
+    }
+
+    /// AVPlayer KVO 线程只生成值快照，避免把 AVPlayer 本体带进主线程闭包。
+    private enum PlayerTimeControlSnapshot: Sendable {
+        case playing
+        case waiting
+        case paused
+        case unknown
+    }
+
+    private struct PlayerItemFailure: Sendable {
+        let domain: String
+        let code: Int
+        let message: String
+
+        init(error: any Error) {
+            let nsError = error as NSError
+            domain = nsError.domain
+            code = nsError.code
+            message = error.localizedDescription
+        }
+    }
 
     private let stateRelay = BehaviorRelay<PlaybackState>(value: .idle)
     private let progressRelay = BehaviorRelay<Float>(value: 0)
@@ -267,6 +315,11 @@ public final class VideoPlayerView: UIView {
 
     /// 拆除当前 item 的观察者与 loader（不动 player/layer）
     private func teardownItemObservers() {
+        // 先使当前代次失效，再拆观察者。已经进入 main queue 的旧 KVO / seek / layer 回调
+        // 即使无法被 observation.invalidate() 撤回，也会在执行时被 generation 拒绝。
+        let invalidatedGeneration = loadGeneration.advance()
+        retryWorkItem?.cancel()
+        retryWorkItem = nil
         removePeriodicTimeObserver()
         endOfItemCancellable?.cancel()
         endOfItemCancellable = nil
@@ -274,15 +327,19 @@ public final class VideoPlayerView: UIView {
         playerItemObservation = nil
         timeControlObservation?.invalidate()
         timeControlObservation = nil
+        layerReadyObservation?.invalidate()
+        layerReadyObservation = nil
         for loader in resourceLoaders {
             loader.invalidate()
         }
         resourceLoaders.removeAll()
+        PlayerLogger.player.debug("当前播放 item 已失效: generation=\(invalidatedGeneration)")
     }
 
     /// 装载指定分段并应用到播放器。段内起播位置由 pendingSeekTime（段内秒）控制。
     private func loadSegment(at index: Int) {
         guard index >= 0, index < segments.count else { return }
+        let generation = loadGeneration.advance()
         currentSegmentIndex = index
         let segment = segments[index]
         currentVideoURL = segment.url
@@ -296,7 +353,8 @@ public final class VideoPlayerView: UIView {
         resourceLoaders = [loader]
 
         let item = AVPlayerItem(asset: asset)
-        applyPlayerItem(item)
+        applyPlayerItem(item, generation: generation)
+        PlayerLogger.player.debug("开始装载播放 item: generation=\(generation), segment=\(index)")
     }
 
     /// 切换到指定分段（段间衔接 / 跨段 seek / 当前段重试），innerSeek 为段内起播秒
@@ -371,8 +429,6 @@ public final class VideoPlayerView: UIView {
         retryWorkItem?.cancel()
         retryWorkItem = nil
         teardownItemObservers()
-        layerReadyObservation?.invalidate()
-        layerReadyObservation = nil
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         currentVideoId = nil
@@ -459,13 +515,15 @@ public final class VideoPlayerView: UIView {
         return AVURLAsset(url: url, options: options)
     }
 
-    private func applyPlayerItem(_ item: AVPlayerItem) {
+    private func applyPlayerItem(_ item: AVPlayerItem, generation: UInt64) {
+        let itemID = ObjectIdentifier(item)
+
         // 前向缓冲：详情页 30s 抗卡，Feed 可调小加快首帧、少浪费流量
         item.preferredForwardBufferDuration = preferredForwardBufferSeconds
         item.audioTimePitchAlgorithm = .lowQualityZeroLatency
 
         // 先注册 KVO，再设置 item——避免 readyToPlay 在 KVO 注册前发生
-        observePlayerItem(item)
+        observePlayerItem(item, generation: generation)
 
         // 复用 AVPlayer/AVPlayerLayer，直接替换 item（不先置 nil）
         if let player = self.player {
@@ -478,15 +536,29 @@ public final class VideoPlayerView: UIView {
             layer.frame = bounds
             self.layer.insertSublayer(layer, at: 0)
             self.playerLayer = layer
-            observeLayerReadyForDisplay(layer)
+        }
+        if let playerLayer {
+            // layer observer 也按 item 重建，避免它永久携带首个 item 的 generation。
+            observeLayerReadyForDisplay(
+                playerLayer,
+                generation: generation,
+                itemID: itemID
+            )
         }
         // 让系统管理缓冲和 stall，避免纯视频流反复卡顿
         player?.automaticallyWaitsToMinimizeStalling = true
 
         // 观察 player 的 timeControlStatus 来精确检测播放/缓冲/暂停状态
-        observeTimeControlStatus()
+        observeTimeControlStatus(generation: generation, itemID: itemID)
 
-        addPeriodicTimeObserver()
+        addPeriodicTimeObserver(generation: generation, itemID: itemID)
+    }
+
+    /// generation 与 AVPlayer 当前 item 身份必须同时匹配；只校验 URL/videoId 无法区分
+    /// “同一视频同一分段重载后”的新旧 AVPlayerItem。
+    private func isCurrentLoad(generation: UInt64, itemID: ObjectIdentifier) -> Bool {
+        loadGeneration.accepts(generation)
+            && player?.currentItem.map(ObjectIdentifier.init) == itemID
     }
 
     private func setupNotifications() {
@@ -506,12 +578,15 @@ public final class VideoPlayerView: UIView {
 
     private func playerDidFinish(_ notification: Notification) {
         // 用 ObjectIdentifier（Sendable）而非直接捕获 AVPlayerItem（非 Sendable）跨越 async
-        let finishedItemId = (notification.object as? AVPlayerItem).map { ObjectIdentifier($0) }
+        guard let finishedItemID = (notification.object as? AVPlayerItem).map({ ObjectIdentifier($0) }) else {
+            PlayerLogger.player.warning("收到缺少 AVPlayerItem 身份的播放结束通知，已忽略")
+            return
+        }
         // AVPlayerItemDidPlayToEndTime 可能在非主线程投递，UI/relay 更新与 seek 统一切回主线程
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             // 只处理仍是当前 item 的完成事件（切走/换视频后旧 item 的完成事件忽略）
-            guard self.player?.currentItem.map({ ObjectIdentifier($0) }) == finishedItemId else { return }
+            guard self.player?.currentItem.map({ ObjectIdentifier($0) }) == finishedItemID else { return }
 
             // 多段视频：当前段播完且还有后续段 → 顺序衔接下一段（这是片中，不是片尾）
             if self.isMultiSegment, self.currentSegmentIndex + 1 < self.segments.count {
@@ -529,10 +604,16 @@ public final class VideoPlayerView: UIView {
                     self.advanceToSegment(0, innerSeek: 0, autoplay: true)
                     return
                 }
+                let generation = self.loadGeneration.current
                 self.player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-                    guard let self, !self.suppressAutoLoop,
-                          self.player?.currentItem.map({ ObjectIdentifier($0) }) == finishedItemId else { return }
-                    self.player?.play()
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              !self.suppressAutoLoop,
+                              self.isCurrentLoad(generation: generation, itemID: finishedItemID) else {
+                            return
+                        }
+                        self.player?.play()
+                    }
                 }
                 self.stateRelay.accept(.playing)
                 return
@@ -562,7 +643,16 @@ public final class VideoPlayerView: UIView {
     // MARK: - Error Retry (指数退避，参考 BiliDemo)
 
     /// 尝试重试，返回 true 表示已安排重试，false 表示放弃
-    private func attemptRetry(for error: Error) -> Bool {
+    private func attemptRetry(
+        for failure: PlayerItemFailure,
+        generation: UInt64,
+        itemID: ObjectIdentifier
+    ) -> Bool {
+        guard isCurrentLoad(generation: generation, itemID: itemID) else {
+            PlayerLogger.player.info("旧 item 错误回调已失效，不安排重试: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")
+            return false
+        }
+
         let now = ProcessInfo.processInfo.systemUptime
 
         // 距上次错误超过冷却期，视为新一轮播放失败，重置重试计数。
@@ -581,8 +671,8 @@ public final class VideoPlayerView: UIView {
         }
 
         // 判断是否为可重试错误
-        guard Self.isRetryableError(error) else {
-            PlayerLogger.player.error("不可重试的错误: \(error.localizedDescription)")
+        guard Self.isRetryableError(failure) else {
+            PlayerLogger.player.error("不可重试的错误: \(failure.message)")
             return false
         }
 
@@ -595,12 +685,14 @@ public final class VideoPlayerView: UIView {
         let scheduledURL = currentVideoURL
         let scheduledVideoId = currentVideoId
         let scheduledSegmentIndex = currentSegmentIndex
+        retryWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self,
+                  self.isCurrentLoad(generation: generation, itemID: itemID),
                   self.currentVideoURL == scheduledURL,
                   self.currentVideoId == scheduledVideoId,
                   self.currentSegmentIndex == scheduledSegmentIndex else {
-                PlayerLogger.player.info("重试触发时视频已切换，丢弃")
+                PlayerLogger.player.info("重试触发时 item/generation 已切换，丢弃: callbackGeneration=\(generation)")
                 return
             }
             let wasPlaying = self.shouldAutoPlay || self.stateRelay.value.isPlaying
@@ -623,10 +715,9 @@ public final class VideoPlayerView: UIView {
     }
 
     /// 判断错误是否可重试（网络类 + 部分 AVFoundation 临时错误）
-    private static func isRetryableError(_ error: Error) -> Bool {
-        let nsError = error as NSError
-        let code = nsError.code
-        let domain = nsError.domain
+    private static func isRetryableError(_ failure: PlayerItemFailure) -> Bool {
+        let code = failure.code
+        let domain = failure.domain
 
         // NSURLErrorDomain 网络错误
         if domain == NSURLErrorDomain {
@@ -676,8 +767,16 @@ public final class VideoPlayerView: UIView {
             duration: dur
         )
     }
+}
 
-    private func observePlayerItem(_ item: AVPlayerItem) {
+// MARK: - Item / Player Observation
+
+/// 观察器回调具有独立的异步生命周期，集中在同文件扩展中，避免播放器核心命令与
+/// KVO/定时回调门控继续堆叠在主类体内。private 成员在同文件扩展中仍保持封装边界。
+private extension VideoPlayerView {
+    private func observePlayerItem(_ item: AVPlayerItem, generation: UInt64) {
+        let itemID = ObjectIdentifier(item)
+
         // 按 item 订阅 didPlayToEndTime（不会收到其他 VideoPlayerView 的 item 通知）
         endOfItemCancellable = NotificationCenter.default
             .publisher(for: .AVPlayerItemDidPlayToEndTime, object: item)
@@ -686,69 +785,131 @@ public final class VideoPlayerView: UIView {
             }
 
         playerItemObservation = item.observe(\.status) { [weak self] item, _ in
-            guard let self else { return }
-            DispatchQueue.main.async {
-                switch item.status {
-                case .readyToPlay:
-                    // fMP4 的 item.duration 可能为 nan/0/极短值，优先使用 API 提供的时长；
-                    // 多段视频的 item.duration 只是当前段长，durationRelay 必须是全片总长。
-                    let itemDur = item.duration.seconds
-                    let effectiveDuration: TimeInterval
-                    if self.isMultiSegment {
-                        effectiveDuration = self.knownDuration
-                    } else if itemDur.isFinite, itemDur > 1.0 {
-                        effectiveDuration = itemDur
-                    } else if self.knownDuration > 0 {
-                        effectiveDuration = self.knownDuration
-                    } else {
-                        effectiveDuration = itemDur
-                    }
-                    self.durationRelay.accept(effectiveDuration)
-                    self.loadingIndicator.stopAnimating()
-                    // 成功加载后，重置重试计数
-                    self.retryCount = 0
-                    // 恢复播放进度（seekToTime 续播）
-                    if self.pendingSeekTime > 0 {
-                        let seekTime = CMTime(seconds: self.pendingSeekTime, preferredTimescale: 600)
-                        let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
-                        self.player?.seek(to: seekTime, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
-                            guard let self, self.shouldAutoPlay else { return }
-                            self.play()
+            guard self != nil else { return }
+
+            // KVO 可能由 AVFoundation 内部线程调用；在这里立刻提取值快照，主线程闭包不捕获
+            // AVPlayerItem / Error 等非 Sendable 对象。
+            let snapshot: PlayerItemStatusSnapshot
+            switch item.status {
+            case .readyToPlay:
+                snapshot = .ready(duration: item.duration.seconds)
+            case .failed:
+                snapshot = .failed(item.error.map { PlayerItemFailure(error: $0) })
+            default:
+                return
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                self?.handlePlayerItemStatus(
+                    snapshot,
+                    generation: generation,
+                    itemID: itemID
+                )
+            }
+        }
+    }
+
+    private func handlePlayerItemStatus(
+        _ snapshot: PlayerItemStatusSnapshot,
+        generation: UInt64,
+        itemID: ObjectIdentifier
+    ) {
+        guard isCurrentLoad(generation: generation, itemID: itemID) else {
+            PlayerLogger.player.info("忽略旧 item KVO 回调: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")
+            return
+        }
+
+        switch snapshot {
+        case .ready(let itemDuration):
+            // fMP4 的 item.duration 可能为 nan/0/极短值，优先使用 API 提供的时长；
+            // 多段视频的 item.duration 只是当前段长，durationRelay 必须是全片总长。
+            let resolvedDuration: TimeInterval
+            if isMultiSegment {
+                resolvedDuration = knownDuration
+            } else if itemDuration.isFinite, itemDuration > 1.0 {
+                resolvedDuration = itemDuration
+            } else if knownDuration > 0 {
+                resolvedDuration = knownDuration
+            } else {
+                resolvedDuration = itemDuration
+            }
+            durationRelay.accept(resolvedDuration)
+            loadingIndicator.stopAnimating()
+            retryCount = 0
+
+            // 恢复播放进度（seekToTime 续播）。seek completion 可能晚于下一次切 item，
+            // 因此完成时再次校验同一 generation + item 身份。
+            if pendingSeekTime > 0 {
+                let seekTime = CMTime(seconds: pendingSeekTime, preferredTimescale: 600)
+                let tolerance = CMTime(seconds: 0.5, preferredTimescale: 600)
+                pendingSeekTime = 0
+                player?.seek(
+                    to: seekTime,
+                    toleranceBefore: tolerance,
+                    toleranceAfter: tolerance
+                ) { [weak self] _ in
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        guard self.isCurrentLoad(generation: generation, itemID: itemID) else {
+                            PlayerLogger.player.info("忽略旧 item seek 完成回调: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")
+                            return
                         }
-                        self.pendingSeekTime = 0
-                    } else if self.shouldAutoPlay {
+                        guard self.shouldAutoPlay else { return }
                         self.play()
                     }
-                case .failed:
-                    self.loadingIndicator.stopAnimating()
-                    if let error = item.error {
-                        // 尝试智能重试（指数退避）
-                        if !self.attemptRetry(for: error) {
-                            self.stateRelay.accept(.failed(error.localizedDescription))
-                        }
-                    }
-                default:
-                    break
                 }
+            } else if shouldAutoPlay {
+                play()
+            }
+
+        case .failed(let failure):
+            loadingIndicator.stopAnimating()
+            guard let failure else {
+                PlayerLogger.player.error("播放器 item 失败但没有提供底层错误: generation=\(generation)")
+                stateRelay.accept(.failed("视频加载失败"))
+                return
+            }
+
+            if !attemptRetry(for: failure, generation: generation, itemID: itemID) {
+                stateRelay.accept(.failed(failure.message))
             }
         }
     }
 
     /// 观察 AVPlayer.timeControlStatus 精确检测播放/缓冲/暂停状态
-    private func observeTimeControlStatus() {
+    private func observeTimeControlStatus(generation: UInt64, itemID: ObjectIdentifier) {
         timeControlObservation = player?.observe(\.timeControlStatus) { [weak self] player, _ in
-            guard let self else { return }
-            DispatchQueue.main.async {
-                switch player.timeControlStatus {
+            guard self != nil else { return }
+
+            let snapshot: PlayerTimeControlSnapshot
+            switch player.timeControlStatus {
+            case .playing:
+                snapshot = .playing
+            case .waitingToPlayAtSpecifiedRate:
+                snapshot = .waiting
+            case .paused:
+                snapshot = .paused
+            @unknown default:
+                snapshot = .unknown
+            }
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.isCurrentLoad(generation: generation, itemID: itemID) else {
+                    PlayerLogger.player.info("忽略旧 item 播放状态回调: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")
+                    return
+                }
+
+                switch snapshot {
                 case .playing:
                     self.loadingIndicator.stopAnimating()
                     self.hidePoster() // 兜底：真正开始播放即隐藏封面海报
                     self.stateRelay.accept(.playing)
-                case .waitingToPlayAtSpecifiedRate:
+                case .waiting:
                     self.loadingIndicator.startAnimating()
                 case .paused:
                     self.loadingIndicator.stopAnimating()
-                @unknown default:
+                case .unknown:
                     break
                 }
             }
@@ -756,34 +917,54 @@ public final class VideoPlayerView: UIView {
     }
 
     /// 观察首帧是否就绪，就绪后隐藏封面海报（避免加载期不透明黑色 layer 造成黑屏）
-    private func observeLayerReadyForDisplay(_ layer: AVPlayerLayer) {
+    private func observeLayerReadyForDisplay(
+        _ layer: AVPlayerLayer,
+        generation: UInt64,
+        itemID: ObjectIdentifier
+    ) {
+        layerReadyObservation?.invalidate()
         // 只捕获 Sendable 的 Bool（change.newValue），不要把 AVPlayerLayer 送进 main.async（Swift6 数据竞争）
-        layerReadyObservation = layer.observe(\.isReadyForDisplay, options: [.new]) { [weak self] _, change in
+        layerReadyObservation = layer.observe(\.isReadyForDisplay, options: [.initial, .new]) { [weak self] _, change in
             let ready = change.newValue ?? false
             guard ready else { return }
-            DispatchQueue.main.async { self?.hidePoster() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.isCurrentLoad(generation: generation, itemID: itemID),
+                      self.player?.currentItem?.status == .readyToPlay else {
+                    PlayerLogger.player.info("忽略旧 item 首帧回调: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")
+                    return
+                }
+                self.hidePoster()
+            }
         }
     }
 
-    private func addPeriodicTimeObserver() {
+    private func addPeriodicTimeObserver(generation: UInt64, itemID: ObjectIdentifier) {
         let interval = CMTime(seconds: 0.5, preferredTimescale: 600)
         timeObserverToken = player?.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self] time in
-            guard let self else { return }
-            // 多段视频：全局时间 = 当前段全局起点 + 段内时间
-            let current = self.currentSegmentStart + time.seconds
-            // 优先使用 durationRelay（已包含 API 修正时长）
-            let duration = self.durationRelay.value
-            guard duration.isFinite, duration > 0 else { return }
-            self.currentTimeRelay.accept(current)
-            self.progressRelay.accept(Float(current / duration))
+            let itemTime = time.seconds
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                guard self.isCurrentLoad(generation: generation, itemID: itemID) else {
+                    PlayerLogger.player.debug("忽略旧 item 进度回调: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")
+                    return
+                }
+                // 多段视频：全局时间 = 当前段全局起点 + 段内时间
+                let current = self.currentSegmentStart + itemTime
+                // 优先使用 durationRelay（已包含 API 修正时长）
+                let duration = self.durationRelay.value
+                guard duration.isFinite, duration > 0 else { return }
+                self.currentTimeRelay.accept(current)
+                self.progressRelay.accept(Float(current / duration))
 
-            // 播放中每 5s 节流落盘一次续播进度：原本只在暂停/切视频/切后台时保存，
-            // 前台播放中崩溃会丢当次进度，周期性保存后续播对崩溃也可靠。
-            if self.stateRelay.value.isPlaying {
-                let now = ProcessInfo.processInfo.systemUptime
-                if now - self.lastProgressSaveTime >= Self.progressSaveInterval {
-                    self.lastProgressSaveTime = now
-                    self.saveCurrentProgress()
+                // 播放中每 5s 节流落盘一次续播进度：原本只在暂停/切视频/切后台时保存，
+                // 前台播放中崩溃会丢当次进度，周期性保存后续播对崩溃也可靠。
+                if self.stateRelay.value.isPlaying {
+                    let now = ProcessInfo.processInfo.systemUptime
+                    if now - self.lastProgressSaveTime >= Self.progressSaveInterval {
+                        self.lastProgressSaveTime = now
+                        self.saveCurrentProgress()
+                    }
                 }
             }
         }
