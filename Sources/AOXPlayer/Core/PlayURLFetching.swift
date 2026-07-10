@@ -21,14 +21,18 @@ public struct PreloadedPlaybackSource: Sendable {
 
     public let videoURL: String
     public let audioURL: String?
+    /// true 表示视频轨本身无声；缓存消费方必须同时拿到有效 audioURL，不能静默降级。
+    public let requiresSeparateAudio: Bool
     public let knownDuration: TimeInterval?
     /// 全部播放分段。durl 多段视频 >1；缺省视为单段 videoURL。
     public let segments: [Segment]
 
-    public init(videoURL: String, audioURL: String? = nil, knownDuration: TimeInterval? = nil,
+    public init(videoURL: String, audioURL: String? = nil, requiresSeparateAudio: Bool = false,
+                knownDuration: TimeInterval? = nil,
                 segments: [Segment] = []) {
         self.videoURL = videoURL
         self.audioURL = audioURL
+        self.requiresSeparateAudio = requiresSeparateAudio
         self.knownDuration = knownDuration
         self.segments = segments.isEmpty ? [Segment(url: videoURL, duration: knownDuration)] : segments
     }

@@ -41,13 +41,14 @@ struct PlayerLoadGenerationState: Sendable {
 // MARK: - Video Player View
 
 /// 视频播放器视图，封装 AVPlayer
-/// 特性：自动播放、缓冲优化、Referer/UA Header 注入、重试逻辑、durl 多段顺序衔接
+/// 特性：自动播放、缓冲优化、Referer/UA Header 注入、重试逻辑、DASH 双轨合成、durl 多段顺序衔接
 public final class VideoPlayerView: UIView {
 
     // MARK: - Configuration
 
     /// 自定义 HTTP Header，宿主 App 可在启动时设置（如 CDN 所需的 Referer / User-Agent）
-    public nonisolated(unsafe) static var customHeaders: [String: String] = [:]
+    /// 所有播放器装载入口均在主线程，启动配置也由 AppDelegate 主线程执行。
+    @MainActor public static var customHeaders: [String: String] = [:]
 
     /// 前向缓冲时长（秒）。详情页默认 30s 更抗卡；竖滑 Feed 可调小加快首帧、少浪费被划走视频的流量。
     public var preferredForwardBufferSeconds: Double = 30.0
@@ -62,19 +63,30 @@ public final class VideoPlayerView: UIView {
     private var layerReadyObservation: NSKeyValueObservation?
     private var timeObserverToken: Any?
     private var resourceLoaders: [VideoResourceLoader] = []
+    /// Composition 的轨段引用来自这些 AVURLAsset。显式保留到 item 拆除，确保自定义
+    /// resourceLoader delegate 在远程 DASH 播放全程都有对应源资产承载。
+    private var sourceAssets: [AVURLAsset] = []
     private var cancellables = Set<AnyCancellable>()
     /// AVPlayerItemDidPlayToEndTime 订阅（每个 item 独立）
     private var endOfItemCancellable: AnyCancellable?
     /// 已排期的重试（可取消，防止切走视频后仍重载共享播放器）
     private var retryWorkItem: DispatchWorkItem?
+    /// DASH 双轨的异步解析 / 合成任务。切源、停止和重试都会先取消它。
+    private var mediaPreparationTask: Task<Void, Never>?
+    private let dashCompositionBuilder: any DASHCompositionBuilding
 
     /// 当前 item/load 代次。只在主线程推进；异步回调携带值副本回来校验。
     private var loadGeneration = PlayerLoadGenerationState()
 
     /// 当前视频标识，用于续播
     private var currentVideoId: String?
+    /// 媒体缓存身份与续播身份分离：同一 BV 的不同 cid 可以共用用户进度语义，
+    /// 但绝不能复用视频/音频字节缓存，否则多 P 视频会串轨。
+    private var currentMediaCacheKey: String?
     /// 当前分段 URL（用于重试身份校验）
     private var currentVideoURL: URL?
+    /// 当前 DASH 音频 URL。nil 表示 durl/普通合流视频，继续走原有直接 AVURLAsset 路径。
+    private var currentAudioURL: URL?
     /// API 提供的已知时长（秒，全片总长），用于 fMP4 时长不可靠时的回退
     private var knownDuration: TimeInterval = 0
 
@@ -182,6 +194,17 @@ public final class VideoPlayerView: UIView {
     // MARK: - Init
 
     public override init(frame: CGRect) {
+        self.dashCompositionBuilder = DASHCompositionBuilder()
+        super.init(frame: frame)
+        backgroundColor = .black
+        addSubview(posterImageView)
+        addSubview(loadingIndicator)
+        setupNotifications()
+    }
+
+    /// 仅供 AOXPlayer 单元测试替换耗时的远程媒体解析，不对业务模块暴露 AVFoundation 组装细节。
+    init(frame: CGRect, dashCompositionBuilder: any DASHCompositionBuilding) {
+        self.dashCompositionBuilder = dashCompositionBuilder
         super.init(frame: frame)
         backgroundColor = .black
         addSubview(posterImageView)
@@ -193,7 +216,11 @@ public final class VideoPlayerView: UIView {
     required init?(coder: NSCoder) { fatalError() }
 
     deinit {
-        stop()
+        // UIView 按 UIKit 契约在主线程销毁；显式声明这一事实，避免 Swift 6 把 deinit
+        // 视为 nonisolated 后对 stop() 产生跨 actor 警告。
+        MainActor.assumeIsolated {
+            stop()
+        }
     }
 
     public override func layoutSubviews() {
@@ -237,9 +264,11 @@ public final class VideoPlayerView: UIView {
 
     // MARK: - Public Methods
 
-    public func setVideoURLs(videoURL: URL, audioURL: URL?, videoId: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
+    public func setVideoURLs(videoURL: URL, audioURL: URL?, videoId: String? = nil, mediaCacheKey: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
         setVideoSegments([VideoSegment(url: videoURL, duration: knownDuration)],
-                         videoId: videoId, knownDuration: knownDuration, resumeFromLastPosition: resumeFromLastPosition)
+                         audioURL: audioURL, videoId: videoId, mediaCacheKey: mediaCacheKey,
+                         knownDuration: knownDuration,
+                         resumeFromLastPosition: resumeFromLastPosition)
     }
 
     public func setVideoURL(_ url: URL, videoId: String? = nil, knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
@@ -248,7 +277,9 @@ public final class VideoPlayerView: UIView {
     }
 
     /// 设置播放分段（durl 多段视频传全部分段，播放器按全局时间轴顺序衔接；单段就传一个）
-    public func setVideoSegments(_ newSegments: [VideoSegment], videoId: String? = nil,
+    /// - Parameter audioURL: DASH 独立音频轨。nil 时维持 durl / 合流视频的原路径。
+    public func setVideoSegments(_ newSegments: [VideoSegment], audioURL: URL? = nil, videoId: String? = nil,
+                                 mediaCacheKey: String? = nil,
                                  knownDuration: TimeInterval? = nil, resumeFromLastPosition: Bool = true) {
         guard !newSegments.isEmpty else { return }
 
@@ -280,6 +311,8 @@ public final class VideoPlayerView: UIView {
         self.segments = effectiveSegments
         self.segmentStartOffsets = Self.startOffsets(for: effectiveSegments)
         self.currentVideoId = videoId
+        self.currentMediaCacheKey = mediaCacheKey ?? videoId
+        self.currentAudioURL = audioURL
         // 全片总长：优先 API 的 knownDuration（显式 0 视为缺失，如 timelength=0），
         // 缺失时用分段时长之和兜底，避免 durationRelay=0 导致进度/seek/续播整体失效
         let segmentSum = effectiveSegments.compactMap(\.duration).reduce(0, +)
@@ -320,6 +353,8 @@ public final class VideoPlayerView: UIView {
         let invalidatedGeneration = loadGeneration.advance()
         retryWorkItem?.cancel()
         retryWorkItem = nil
+        mediaPreparationTask?.cancel()
+        mediaPreparationTask = nil
         removePeriodicTimeObserver()
         endOfItemCancellable?.cancel()
         endOfItemCancellable = nil
@@ -333,6 +368,7 @@ public final class VideoPlayerView: UIView {
             loader.invalidate()
         }
         resourceLoaders.removeAll()
+        sourceAssets.removeAll()
         PlayerLogger.player.debug("当前播放 item 已失效: generation=\(invalidatedGeneration)")
     }
 
@@ -345,16 +381,89 @@ public final class VideoPlayerView: UIView {
         currentVideoURL = segment.url
 
         // 稳定缓存 key：业务身份 + 段号（同一 loader 只服务一个分段 URL，段间互不串写）
-        let cacheKey = (currentVideoId?.isEmpty == false) ? "\(currentVideoId!)#s\(index)" : nil
+        let cacheKey = (currentMediaCacheKey?.isEmpty == false) ? "\(currentMediaCacheKey!)#s\(index)" : nil
 
-        // 自定义 scheme + resource loader 注入 CDN Header（Referer/UA）
-        let loader = VideoResourceLoader(headers: Self.customHeaders, cacheKey: cacheKey)
-        let asset = makeAsset(from: segment.url, loader: loader)
-        resourceLoaders = [loader]
+        // 自定义 scheme + resource loader 注入 CDN Header（Referer/UA）。视频、音频必须使用
+        // 独立 loader 与缓存 key，否则两个 fMP4 的 range 请求会污染同一缓存文件。
+        let videoLoader = VideoResourceLoader(headers: Self.customHeaders, cacheKey: cacheKey)
+        let videoAsset = makeAsset(from: segment.url, loader: videoLoader)
 
-        let item = AVPlayerItem(asset: asset)
-        applyPlayerItem(item, generation: generation)
-        PlayerLogger.player.debug("开始装载播放 item: generation=\(generation), segment=\(index)")
+        guard let audioURL = currentAudioURL else {
+            resourceLoaders = [videoLoader]
+            sourceAssets = [videoAsset]
+            let item = AVPlayerItem(asset: videoAsset)
+            applyPlayerItem(item, generation: generation)
+            PlayerLogger.player.debug("开始装载合流播放 item: generation=\(generation), segment=\(index)")
+            return
+        }
+
+        let audioCacheKey = (currentMediaCacheKey?.isEmpty == false) ? "\(currentMediaCacheKey!)#dash-audio" : nil
+        let audioLoader = VideoResourceLoader(headers: Self.customHeaders, cacheKey: audioCacheKey)
+        let audioAsset = makeAsset(from: audioURL, loader: audioLoader)
+        resourceLoaders = [videoLoader, audioLoader]
+        sourceAssets = [videoAsset, audioAsset]
+
+        let expectedSegmentDuration = segment.duration ?? (isMultiSegment ? nil : (knownDuration > 0 ? knownDuration : nil))
+        let audioOffset = currentSegmentStart
+        PlayerLogger.player.info(
+            "开始准备 DASH 双轨: generation=\(generation), segment=\(index), audioOffset=\(audioOffset, format: .fixed(precision: 3)), videoHost=\(segment.url.host ?? "unknown"), audioHost=\(audioURL.host ?? "unknown")"
+        )
+
+        mediaPreparationTask = Task { @MainActor [weak self, videoAsset, audioAsset] in
+            guard let self else { return }
+            do {
+                let result = try await dashCompositionBuilder.build(
+                    videoAsset: videoAsset,
+                    audioAsset: audioAsset,
+                    audioOffset: audioOffset,
+                    expectedVideoDuration: expectedSegmentDuration
+                )
+                try Task.checkCancellation()
+                guard loadGeneration.accepts(generation),
+                      currentSegmentIndex == index,
+                      currentVideoURL == segment.url,
+                      currentAudioURL == audioURL else {
+                    PlayerLogger.player.info(
+                        "忽略旧 DASH 合成结果: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)"
+                    )
+                    return
+                }
+
+                if result.audioDuration + 0.1 < result.videoDuration {
+                    PlayerLogger.player.warning(
+                        "DASH 音轨短于视频轨，尾部将静音: video=\(result.videoDuration, format: .fixed(precision: 3)), audio=\(result.audioDuration, format: .fixed(precision: 3)), generation=\(generation)"
+                    )
+                }
+
+                mediaPreparationTask = nil
+                let item = AVPlayerItem(asset: result.asset)
+                applyPlayerItem(item, generation: generation)
+                PlayerLogger.player.info(
+                    "DASH 双轨合成完成: generation=\(generation), segment=\(index), video=\(result.videoDuration, format: .fixed(precision: 3)), audio=\(result.audioDuration, format: .fixed(precision: 3))"
+                )
+            } catch is CancellationError {
+                PlayerLogger.player.info("DASH 双轨准备已取消: generation=\(generation), segment=\(index)")
+            } catch {
+                guard loadGeneration.accepts(generation),
+                      currentSegmentIndex == index,
+                      currentVideoURL == segment.url,
+                      currentAudioURL == audioURL else {
+                    PlayerLogger.player.info(
+                        "忽略旧 DASH 准备失败: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current), error=\(error.localizedDescription)"
+                    )
+                    return
+                }
+                mediaPreparationTask = nil
+                loadingIndicator.stopAnimating()
+                let failure = PlayerItemFailure(error: error)
+                PlayerLogger.player.error(
+                    "DASH 双轨准备失败: generation=\(generation), segment=\(index), domain=\(failure.domain), code=\(failure.code), error=\(failure.message)"
+                )
+                if !attemptRetry(for: failure, generation: generation, itemID: nil) {
+                    stateRelay.accept(.failed(failure.message))
+                }
+            }
+        }
     }
 
     /// 切换到指定分段（段间衔接 / 跨段 seek / 当前段重试），innerSeek 为段内起播秒
@@ -432,7 +541,9 @@ public final class VideoPlayerView: UIView {
         player?.pause()
         player?.replaceCurrentItem(with: nil)
         currentVideoId = nil
+        currentMediaCacheKey = nil
         currentVideoURL = nil
+        currentAudioURL = nil
         knownDuration = 0
         pendingSeekTime = 0
         segments = []
@@ -520,7 +631,7 @@ public final class VideoPlayerView: UIView {
 
         // 前向缓冲：详情页 30s 抗卡，Feed 可调小加快首帧、少浪费流量
         item.preferredForwardBufferDuration = preferredForwardBufferSeconds
-        item.audioTimePitchAlgorithm = .lowQualityZeroLatency
+        item.audioTimePitchAlgorithm = .timeDomain
 
         // 先注册 KVO，再设置 item——避免 readyToPlay 在 KVO 注册前发生
         observePlayerItem(item, generation: generation)
@@ -556,9 +667,10 @@ public final class VideoPlayerView: UIView {
 
     /// generation 与 AVPlayer 当前 item 身份必须同时匹配；只校验 URL/videoId 无法区分
     /// “同一视频同一分段重载后”的新旧 AVPlayerItem。
-    private func isCurrentLoad(generation: UInt64, itemID: ObjectIdentifier) -> Bool {
-        loadGeneration.accepts(generation)
-            && player?.currentItem.map(ObjectIdentifier.init) == itemID
+    private func isCurrentLoad(generation: UInt64, itemID: ObjectIdentifier?) -> Bool {
+        guard loadGeneration.accepts(generation) else { return false }
+        guard let itemID else { return true }
+        return player?.currentItem.map(ObjectIdentifier.init) == itemID
     }
 
     private func setupNotifications() {
@@ -630,7 +742,16 @@ public final class VideoPlayerView: UIView {
     private var wasPlayingBeforeBackground = false
 
     private func appDidEnterBackground() {
+        // 加载中（尤其 DASH 双轨异步合成中）也可能带有自动起播意图。若只判断
+        // isPlaying，item 会在 App 已进入后台后 ready 并自行播放音频。
+        let isLoading: Bool
+        if case .loading = stateRelay.value {
+            isLoading = true
+        } else {
+            isLoading = false
+        }
         wasPlayingBeforeBackground = stateRelay.value.isPlaying
+            || (isLoading && shouldAutoPlay)
         if wasPlayingBeforeBackground {
             pause() // pause() 内会保存进度
         }
@@ -646,7 +767,7 @@ public final class VideoPlayerView: UIView {
     private func attemptRetry(
         for failure: PlayerItemFailure,
         generation: UInt64,
-        itemID: ObjectIdentifier
+        itemID: ObjectIdentifier?
     ) -> Bool {
         guard isCurrentLoad(generation: generation, itemID: itemID) else {
             PlayerLogger.player.info("旧 item 错误回调已失效，不安排重试: callbackGeneration=\(generation), activeGeneration=\(self.loadGeneration.current)")

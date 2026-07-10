@@ -208,7 +208,11 @@ public final class VideoURLPreloader: @unchecked Sendable {
                     return
                 }
 
-                if let source, !source.videoURL.isEmpty {
+                if let source,
+                   !source.videoURL.isEmpty,
+                   (!source.requiresSeparateAudio || source.audioURL?.isEmpty == false),
+                   source.audioURL?.isEmpty != true,
+                   source.segments.allSatisfy({ !$0.url.isEmpty }) {
                     let stored = self.store(
                         source,
                         videoId: videoId,
@@ -227,6 +231,13 @@ public final class VideoURLPreloader: @unchecked Sendable {
                 self.finishRequest(videoId: videoId, generation: requestGeneration, outcome: .cancelled)
                 PlayerLogger.preloader.debug("预加载任务已取消: \(videoId)")
             } catch {
+                // 部分网络栈会把显式 cancel 包装成自己的 transport error。Task 代次已经取消时，
+                // 业务语义仍是窗口收缩而不是请求故障，不能污染 failure 指标或错误日志。
+                guard !Task.isCancelled else {
+                    self.finishRequest(videoId: videoId, generation: requestGeneration, outcome: .cancelled)
+                    PlayerLogger.preloader.debug("预加载 transport 在取消后返回错误，按取消收口: \(videoId)")
+                    return
+                }
                 self.finishRequest(videoId: videoId, generation: requestGeneration, outcome: .failure)
                 PlayerLogger.preloader.error("预加载失败: \(videoId) - \(error.localizedDescription)")
             }

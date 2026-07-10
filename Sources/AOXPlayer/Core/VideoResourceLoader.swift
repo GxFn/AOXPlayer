@@ -20,7 +20,7 @@ struct HTTPStatusError: Error, LocalizedError {
 /// - AVAssetResourceLoaderDelegate 回调 → delegateQueue
 /// - URLSessionDataDelegate 回调 → delegateQueue（共享 OperationQueue）
 /// - 所有状态（managers / taskToManager）只在 delegateQueue 上访问，不需要锁
-final class VideoResourceLoader: NSObject {
+final class VideoResourceLoader: NSObject, @unchecked Sendable {
 
     // MARK: - Types
 

@@ -194,7 +194,6 @@ public final class VideoCacheManager: @unchecked Sendable {
     /// 在独立 evictionQueue 执行，不阻塞 readData。
     public func enforceBudget() {
         evictionQueue.async { [self] in
-            let activeStem = activeLock.withLock { _activeStem }
             guard let urls = try? fileManager.contentsOfDirectory(
                 at: cacheDirectoryURL,
                 includingPropertiesForKeys: [.fileSizeKey, .contentModificationDateKey],
@@ -238,8 +237,10 @@ public final class VideoCacheManager: @unchecked Sendable {
             // 不清掉的话后续 writeData 重建文件时会把旧区间当真（配合 writeData 的
             // fileExisted 防线双保险），读到稀疏空洞的全零字节。
             guard !evictedStems.isEmpty else { return }
+            // 跨到 cacheQueue 前冻结值快照，不能捕获仍被 evictionQueue 视为可变的局部 var。
+            let evictedStemSnapshot = evictedStems
             cacheQueue.async { [self] in
-                for key in Array(entries.keys) where evictedStems.contains(stem(for: key)) {
+                for key in Array(entries.keys) where evictedStemSnapshot.contains(stem(for: key)) {
                     entries[key] = nil
                     lastPersist[key] = nil
                 }
