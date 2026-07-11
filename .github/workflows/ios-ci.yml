@@ -14,11 +14,11 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout AOXPlayer
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           path: AOXPlayer
       - name: Checkout sibling AOXFoundationKit
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: GxFn/AOXFoundationKit
           # Package.swift 使用 ../AOXFoundationKit，本地路径依赖不会进入 Package.resolved。

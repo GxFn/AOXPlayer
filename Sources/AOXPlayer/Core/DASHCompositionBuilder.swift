@@ -1,4 +1,7 @@
-import AVFoundation
+// Xcode 16.4 的 iOS 18.5 SDK 尚未给 AVAssetTrack 补齐 Sendable 标注；本类型完整隔离在
+// MainActor，轨道对象也不会跨 actor 传递。用 preconcurrency 兼容旧 SDK 的声明缺口，
+// 同时保留异步 loadTracks，避免退回会阻塞主线程的同步 tracks API。
+@preconcurrency import AVFoundation
 import Foundation
 
 /// DASH 音视频分离源合成失败。
