@@ -87,14 +87,21 @@ final class VideoResourceLoader: NSObject, @unchecked Sendable {
     // MARK: - URL Conversion
 
     static func customURL(from originalURL: URL) -> URL? {
-        guard let scheme = originalURL.scheme else { return nil }
+        guard let scheme = originalURL.scheme,
+              ["http", "https"].contains(scheme.lowercased()) else { return nil }
         let str = originalURL.absoluteString
         let idx = str.index(str.startIndex, offsetBy: scheme.count)
-        return URL(string: customScheme + str[idx...])
+        // 保留原始传输协议。file 等本地资源由 AVURLAsset 自身读取，不进入 HTTP 加载器。
+        let transportScheme = scheme.lowercased() == "http" ? customScheme + "-http" : customScheme
+        return URL(string: transportScheme + str[idx...])
     }
 
     static func originalURL(from customURL: URL) -> URL? {
         let str = customURL.absoluteString
+        let httpPrefix = customScheme + "-http://"
+        if str.hasPrefix(httpPrefix) {
+            return URL(string: "http://" + str.dropFirst(httpPrefix.count))
+        }
         let prefix = customScheme + "://"
         guard str.hasPrefix(prefix) else { return nil }
         let rest = String(str.dropFirst(prefix.count))
@@ -102,6 +109,17 @@ final class VideoResourceLoader: NSObject, @unchecked Sendable {
             return URL(string: rest)
         }
         return URL(string: "https://" + rest)
+    }
+
+    /// respond(with:) 没有显式偏移参数，收到的首字节必须恰好对应 currentOffset。
+    /// 并发的尾部 metadata/seek 请求可以先下载未来区间，但不能把该区间塞进另一个请求的缺口。
+    static func contiguousDataRange(dataOffset: Int64, dataCount: Int,
+                                    currentOffset: Int64, requestEnd: Int64) -> Range<Int>? {
+        guard dataOffset >= 0, dataCount > 0, currentOffset >= dataOffset,
+              currentOffset < requestEnd else { return nil }
+        let (dataEnd, overflow) = dataOffset.addingReportingOverflow(Int64(dataCount))
+        guard !overflow, currentOffset < dataEnd else { return nil }
+        return Int(currentOffset - dataOffset)..<Int(min(dataEnd, requestEnd) - dataOffset)
     }
 
     // MARK: - Lifecycle
@@ -149,11 +167,8 @@ final class VideoResourceLoader: NSObject, @unchecked Sendable {
             metaForInfo = meta
         }
 
-        guard length > 0,
-              cacheManager.hasCachedData(key: key, offset: offset, length: Int(length)),
-              let cached = cacheManager.readData(key: key, offset: offset, length: Int(length)),
-              !cached.isEmpty else { return false }
-
+        guard length > 0, let dataRequest = loadingRequest.dataRequest,
+              cacheManager.hasCachedData(key: key, offset: offset, length: Int(length)) else { return false }
         if let info = loadingRequest.contentInformationRequest, let meta = metaForInfo {
             let mime = meta.contentType ?? "video/mp4"
             if let utType = UTType(mimeType: mime), utType.conforms(to: .audiovisualContent) {
@@ -166,7 +181,25 @@ final class VideoResourceLoader: NSObject, @unchecked Sendable {
             PlayerLogger.resourceLoader.info("离线起播：contentInfo 由缓存 meta 填充, key=\(key)")
         }
 
-        loadingRequest.dataRequest?.respond(with: cached)
+        var cursor = offset
+        let end = offset + length
+        // 全缓存的大文件也按有界块喂给 AVFoundation，避免一次性分配整部视频的内存。
+        while cursor < end {
+            let chunkLength = Int(min(end - cursor, VideoResourceRequestManager.continuationSegmentSize))
+            guard let cached = cacheManager.readData(key: key, offset: cursor, length: chunkLength),
+                  cached.count == chunkLength else {
+                guard cursor > offset else { return false }
+                // 已交付前缀后遇到缓存淘汰/读失败，不能再拼接可能属于新版本的网络后缀。
+                PlayerLogger.resourceLoader.warning("缓存读取中断，结束本次请求并让播放器完整重试: offset=\(cursor)")
+                loadingRequest.finishLoading(with: URLError(.cannotOpenFile))
+                return true
+            }
+            dataRequest.respond(with: cached)
+            cursor += Int64(cached.count)
+        }
+
+
+
         loadingRequest.finishLoading()
         return true
     }
@@ -175,7 +208,7 @@ final class VideoResourceLoader: NSObject, @unchecked Sendable {
 
     /// 从 HTTP 响应设置 contentInformationRequest（仅首次设置，后续跳过）
     private func fillContentInfo(_ lr: AVAssetResourceLoadingRequest, from response: HTTPURLResponse) {
-        guard let info = lr.contentInformationRequest, info.contentType == nil else { return }
+        guard let info = lr.contentInformationRequest else { return }
 
         // contentType：UTType identifier（CDN 返回 octet-stream 时回退 MP4）
         let mimeType = response.mimeType ?? "video/mp4"
@@ -185,16 +218,18 @@ final class VideoResourceLoader: NSObject, @unchecked Sendable {
             info.contentType = UTType.mpeg4Movie.identifier
         }
 
-        // contentLength：优先 Content-Range，回退 Content-Length
-        if let range = response.value(forHTTPHeaderField: "Content-Range"),
-           let totalStr = range.split(separator: "/").last,
-           let total = Int64(totalStr) {
+        // 206 的 Content-Length 只是切片大小；只有完整 200 才能以它推断资源总长。
+        if response.statusCode == 206,
+           let header = response.value(forHTTPHeaderField: "Content-Range"),
+           let range = VideoResourceContentRange(header), let total = range.totalLength {
             info.contentLength = total
             info.isByteRangeAccessSupported = true
-        } else {
+        } else if response.statusCode == 200 {
             if response.expectedContentLength != NSURLSessionTransferSizeUnknown {
                 info.contentLength = response.expectedContentLength
             }
+            info.isByteRangeAccessSupported = false
+        } else {
             info.isByteRangeAccessSupported = response.statusCode == 206
         }
     }
@@ -215,15 +250,16 @@ extension VideoResourceLoader: AVAssetResourceLoaderDelegate {
 
         // 缓存优先
         if let dr = loadingRequest.dataRequest {
-            let offset = dr.currentOffset
-            let length: Int64
-            if dr.requestsAllDataToEndOfResource {
-                length = VideoResourceRequestManager.actualRequestEnd(for: dr) - offset
-            } else {
-                length = Int64(dr.requestedLength)
-            }
-            if serveCacheHit(loadingRequest, key: storageKey(for: originalURL), offset: offset, length: length) {
-                return true
+            let offset = max(dr.requestedOffset, dr.currentOffset)
+            let key = storageKey(for: originalURL)
+            let total = cacheManager.contentInfo(forKey: key)?.totalLength
+            // 未知 EOF 的全量请求先回源获取长度，不能把缓存窗口末尾当成资源末尾。
+            if !dr.requestsAllDataToEndOfResource || total != nil {
+                let end = VideoResourceRequestManager.actualRequestEnd(for: dr, contentLength: total)
+                if end > offset,
+                   serveCacheHit(loadingRequest, key: key, offset: offset, length: end - offset) {
+                    return true
+                }
             }
         }
 
@@ -279,8 +315,7 @@ extension VideoResourceLoader: URLSessionDataDelegate {
             mgr.handleCompletion(error: HTTPStatusError(statusCode: http.statusCode))
             return
         }
-        mgr.handleResponse(response)
-        completionHandler(.allow)
+        completionHandler(mgr.handleResponse(response) ? .allow : .cancel)
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
@@ -315,48 +350,39 @@ extension VideoResourceLoader: VideoResourceRequestManagerDelegate {
         guard let http = response as? HTTPURLResponse else { return }
         // 记录权威 totalLength/mime 到缓存 meta：下次同视频全缓存时可离线起播；
         // total 变化时 storeContentInfo 内部会作废旧缓存（内容已变）。
-        if let range = http.value(forHTTPHeaderField: "Content-Range"),
-           let totalStr = range.split(separator: "/").last,
-           let total = Int64(totalStr), total > 0 {
+        if let total = manager.totalContentLength, total > 0 {
             cacheManager.storeContentInfo(totalLength: total, contentType: http.mimeType, forKey: storageKey(for: manager.url))
         }
         for lr in manager.loadingRequests where !lr.isFinished && !lr.isCancelled {
             fillContentInfo(lr, from: http)
+            if lr.dataRequest == nil, manager.totalContentLength != nil {
+                lr.finishLoading()
+                manager.removeRequest(lr)
+            }
         }
     }
 
     func requestManager(_ manager: VideoResourceRequestManager, didReceive data: Data, at offset: Int64) {
-        let dataEnd = offset + Int64(data.count)
         var finished: [AVAssetResourceLoadingRequest] = []
 
         for lr in manager.loadingRequests {
             guard !lr.isFinished, !lr.isCancelled, let dr = lr.dataRequest else { continue }
 
-            let reqStart = dr.currentOffset
-            let reqEnd = VideoResourceRequestManager.actualRequestEnd(for: dr)
-            guard offset < reqEnd, dataEnd > reqStart else { continue }
-
-            // 探测请求：仅回传 AVPlayer 请求的字节数
-            if dr.requestedLength <= VideoResourceRequestManager.probeThreshold,
-               dr.requestedOffset == 0 {
-                if let http = manager.httpResponse { fillContentInfo(lr, from: http) }
-                let sendLen = min(dr.requestedLength, data.count)
-                if sendLen > 0 { dr.respond(with: data.subdata(in: 0 ..< sendLen)) }
-                lr.finishLoading()
-                finished.append(lr)
+            let reqStart = max(dr.requestedOffset, dr.currentOffset)
+            let reqEnd = VideoResourceRequestManager.actualRequestEnd(for: dr, contentLength: manager.totalContentLength)
+            guard let range = Self.contiguousDataRange(
+                dataOffset: offset, dataCount: data.count, currentOffset: reqStart, requestEnd: reqEnd
+            ) else {
+                if offset > reqStart, reqStart < reqEnd {
+                    PlayerLogger.resourceLoader.debug(
+                        "未来字节块暂不交付此请求，等待补齐前缀: receivedOffset=\(offset), requiredOffset=\(reqStart)"
+                    )
+                }
                 continue
             }
 
-            // 精确交集分发
-            let sendStart = max(offset, reqStart)
-            let sendEnd = min(dataEnd, reqEnd)
-            guard sendEnd > sendStart else { continue }
-
-            let chunkStart = Int(sendStart - offset)
-            let chunkEnd = chunkStart + Int(sendEnd - sendStart)
-            guard chunkEnd <= data.count else { continue }
-
-            dr.respond(with: data.subdata(in: chunkStart ..< chunkEnd))
+            // 探测和正文都按 currentOffset 连续交付；两字节探测也不能在只收到一字节时结束。
+            dr.respond(with: data.subdata(in: range))
 
             if dr.currentOffset >= reqEnd {
                 lr.finishLoading()
@@ -377,11 +403,21 @@ extension VideoResourceLoader: VideoResourceRequestManagerDelegate {
             return
         }
 
+        if error == nil, manager.httpResponse?.statusCode == 200,
+           let total = manager.totalContentLength, total > 0 {
+            cacheManager.storeContentInfo(totalLength: total, contentType: manager.httpResponse?.mimeType,
+                                          forKey: storageKey(for: manager.url))
+        }
+
         for lr in manager.loadingRequests where !lr.isFinished && !lr.isCancelled {
+            // chunked 200 直到成功 EOF 才知道长度；此时补齐资源信息，再完成 info-only / 全量请求。
+            if let total = manager.totalContentLength {
+                lr.contentInformationRequest?.contentLength = total
+            }
             if let error {
                 lr.finishLoading(with: error)
             } else if let dr = lr.dataRequest {
-                if dr.currentOffset >= VideoResourceRequestManager.actualRequestEnd(for: dr) {
+                if dr.currentOffset >= VideoResourceRequestManager.actualRequestEnd(for: dr, contentLength: manager.totalContentLength) {
                     lr.finishLoading()
                 }
             } else {
@@ -393,6 +429,9 @@ extension VideoResourceLoader: VideoResourceRequestManagerDelegate {
             PlayerLogger.resourceLoader.error("下载失败: \(error.localizedDescription), file=\(manager.url.lastPathComponent)")
         }
 
+        for lr in manager.loadingRequests where lr.isFinished || lr.isCancelled {
+            manager.removeRequest(lr)
+        }
         cleanupManagerIfEmpty(for: manager.url)
     }
 }

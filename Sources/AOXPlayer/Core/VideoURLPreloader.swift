@@ -64,7 +64,8 @@ public final class VideoURLPreloader: @unchecked Sendable {
     /// 旧的单 URL 获取实现，保留用于兼容旧接入方
     private var legacyFetcher: PlayURLFetching?
 
-    private init() {}
+    /// 保留内部实例化入口，测试使用独立缓存，避免与共享预取窗口相互取消。
+    init() {}
 
     // MARK: - Configuration
 
@@ -350,6 +351,17 @@ public final class VideoURLPreloader: @unchecked Sendable {
     private func consumeSource(forCacheKey cacheKey: String) -> PreloadedPlaybackSource? {
         var result: PreloadedPlaybackSource?
         cacheQueue.sync {
+            // consume 与 peek 必须遵守同一个签名 URL TTL；取出并删除也不能把过期源交给播放器。
+            if let timestamp = storedAt[cacheKey],
+               ProcessInfo.processInfo.systemUptime - timestamp > policy.sourceTTL {
+                sourceCache[cacheKey] = nil
+                storedAt[cacheKey] = nil
+                orderKeys.removeAll { $0 == cacheKey }
+                expirationCount += 1
+                missCount += 1
+                PlayerLogger.preloader.info("消费预加载源时发现过期，已失效并交回实时请求: \(cacheKey)")
+                return
+            }
             result = sourceCache.removeValue(forKey: cacheKey)
             storedAt[cacheKey] = nil
             orderKeys.removeAll { $0 == cacheKey }

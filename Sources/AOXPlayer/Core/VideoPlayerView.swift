@@ -121,10 +121,6 @@ public final class VideoPlayerView: UIView {
     private var retryCount = 0
     /// 最大重试次数
     private static let maxRetryCount = 3
-    /// 上次错误时间（防止频繁重试，5秒冷却）
-    private var lastErrorTime: TimeInterval = 0
-    /// 重试冷却时间（秒）
-    private static let retryCooldown: TimeInterval = 5.0
 
     /// 从 KVO 回调线程提取出的 Sendable 快照，避免把 AVPlayerItem / Error 跨队列捕获。
     private enum PlayerItemStatusSnapshot: Sendable {
@@ -316,12 +312,13 @@ public final class VideoPlayerView: UIView {
         // 全片总长：优先 API 的 knownDuration（显式 0 视为缺失，如 timelength=0），
         // 缺失时用分段时长之和兜底，避免 durationRelay=0 导致进度/seek/续播整体失效
         let segmentSum = effectiveSegments.compactMap(\.duration).reduce(0, +)
-        let providedDuration = (knownDuration ?? 0) > 0 ? knownDuration : nil
-        self.knownDuration = providedDuration ?? (segmentSum > 0 ? segmentSum : 0)
+        let providedDuration = knownDuration.flatMap { $0.isFinite && $0 > 0 ? $0 : nil }
+        self.knownDuration = providedDuration ?? (segmentSum.isFinite && segmentSum > 0 ? segmentSum : 0)
         // 复位上一条视频的时间/进度残留：重试逻辑会读 currentTimeRelay 反推断点，
         // 若不复位，新视频初载失败重试时会拿到上一条视频的时间
         self.currentTimeRelay.accept(0)
         self.progressRelay.accept(0)
+        self.durationRelay.accept(0)
         self.pendingSeekTime = 0
         self.resumeFromLastPosition = resumeFromLastPosition
         self.lastProgressSaveTime = 0
@@ -409,16 +406,18 @@ public final class VideoPlayerView: UIView {
             "开始准备 DASH 双轨: generation=\(generation), segment=\(index), audioOffset=\(audioOffset, format: .fixed(precision: 3)), videoHost=\(segment.url.host ?? "unknown"), audioHost=\(audioURL.host ?? "unknown")"
         )
 
+        // 解析可能长时间等待网络，只持有 builder 和资产；不能让 view→task→view 阻止 deinit 取消。
+        let builder = dashCompositionBuilder
         mediaPreparationTask = Task { @MainActor [weak self, videoAsset, audioAsset] in
-            guard let self else { return }
             do {
-                let result = try await dashCompositionBuilder.build(
+                let result = try await builder.build(
                     videoAsset: videoAsset,
                     audioAsset: audioAsset,
                     audioOffset: audioOffset,
                     expectedVideoDuration: expectedSegmentDuration
                 )
                 try Task.checkCancellation()
+                guard let self else { return }
                 guard loadGeneration.accepts(generation),
                       currentSegmentIndex == index,
                       currentVideoURL == segment.url,
@@ -444,6 +443,7 @@ public final class VideoPlayerView: UIView {
             } catch is CancellationError {
                 PlayerLogger.player.info("DASH 双轨准备已取消: generation=\(generation), segment=\(index)")
             } catch {
+                guard let self else { return }
                 guard loadGeneration.accepts(generation),
                       currentSegmentIndex == index,
                       currentVideoURL == segment.url,
@@ -500,10 +500,25 @@ public final class VideoPlayerView: UIView {
 
     public func play() {
         suppressAutoLoop = false
+        shouldAutoPlay = true
         // item 未 ready 时不真正播放，仅标记自动播放——readyToPlay 后由 observer 接管
         guard player?.currentItem?.status == .readyToPlay else {
             shouldAutoPlay = true
             return
+        }
+        if case .finished = stateRelay.value {
+            PlayerLogger.player.info("用户在片尾重新播放，回到全片起点: segments=\(self.segments.count)")
+            if isMultiSegment {
+                // 必须回到第 0 段，并先离开 finished；否则新 item 就绪时 play() 会重复重建。
+                stateRelay.accept(.loading)
+                currentTimeRelay.accept(0)
+                progressRelay.accept(0)
+                advanceToSegment(0, innerSeek: 0, autoplay: true)
+                return
+            }
+            // 保留已加载的单段 asset。seek 和播放意图一起提交，不用迟到 completion 恢复播放，
+            // 后续 pause()/seek()/换源可以直接覆盖意图，也不必重新请求可能已过期的 CDN 地址。
+            player?.seek(to: .zero, toleranceBefore: .zero, toleranceAfter: .zero)
         }
         player?.play()
         stateRelay.accept(.playing)
@@ -551,15 +566,29 @@ public final class VideoPlayerView: UIView {
         currentSegmentIndex = 0
         progressRelay.accept(0)
         currentTimeRelay.accept(0)
+        durationRelay.accept(0)
+        wasPlayingBeforeBackground = false
         loadingIndicator.stopAnimating()
     }
 
     public func seek(to progress: Float) {
+        guard progress.isFinite else {
+            PlayerLogger.player.warning("忽略非有限 seek 进度，保留当前播放位置")
+            return
+        }
         // 与显示/保存一致，用校正后的有效时长而非原始 item.duration。
         // fMP4/DASH 下 item.duration 可能是 nan（isNumeric=false），旧实现直接 return，
         // 导致进度条“能看不能拖”——显示走 durationRelay 正常、seek 却失效。
         guard let item = player?.currentItem, let duration = effectiveDuration(), duration > 1.0 else { return }
-        let globalTarget = Double(progress) * duration
+        let globalTarget = Double(min(1, max(0, progress))) * duration
+        PlayerLogger.player.debug("用户请求定位: target=\(globalTarget, format: .fixed(precision: 2))s, duration=\(duration, format: .fixed(precision: 2))s")
+        if case .finished = stateRelay.value, globalTarget < duration {
+            // 已看完后拖离片尾只是选定位置，不能自动播放，也不能让下一次 play() 再回到零点。
+            shouldAutoPlay = false
+            suppressAutoLoop = true
+            stateRelay.accept(.paused)
+            PlayerLogger.player.debug("片尾定位已撤销结束状态，等待用户继续播放")
+        }
 
         // 多段：目标落在其它段时需切段再段内 seek。
         // autoplay 取意图（pause() 已会清 shouldAutoPlay）：初始加载中跨段拖动不丢起播意图，
@@ -594,12 +623,21 @@ public final class VideoPlayerView: UIView {
 
     // MARK: - Private
 
+    /// 对外的时间流始终为有限非负秒数，未知时长用 0，避免 UI 格式化 NaN/∞ 时崩溃。
+    static func resolvedPlaybackDuration(itemDuration: TimeInterval, knownDuration: TimeInterval,
+                                         isMultiSegment: Bool) -> TimeInterval {
+        if isMultiSegment { return knownDuration.isFinite && knownDuration > 0 ? knownDuration : 0 }
+        if itemDuration.isFinite, itemDuration > 1 { return itemDuration }
+        if knownDuration.isFinite, knownDuration > 0 { return knownDuration }
+        return itemDuration.isFinite && itemDuration > 0 ? itemDuration : 0
+    }
+
     /// 统一的有效时长解析：item.duration（可信时）→ durationRelay（API 修正）→ knownDuration。
     /// fMP4/DASH 的 item.duration 常为 nan，seek/保存/显示都必须走同一套回退，避免不一致。
     /// 多段视频的 item.duration 只是当前段时长，必须用全片总长（knownDuration/durationRelay）。
     private func effectiveDuration() -> TimeInterval? {
         if isMultiSegment {
-            if knownDuration > 1.0 { return knownDuration }
+            if knownDuration.isFinite, knownDuration > 1.0 { return knownDuration }
             if durationRelay.value.isFinite, durationRelay.value > 1.0 { return durationRelay.value }
             return nil
         }
@@ -609,7 +647,7 @@ public final class VideoPlayerView: UIView {
         if durationRelay.value.isFinite, durationRelay.value > 1.0 {
             return durationRelay.value
         }
-        if knownDuration > 1.0 {
+        if knownDuration.isFinite, knownDuration > 1.0 {
             return knownDuration
         }
         return nil
@@ -703,7 +741,9 @@ public final class VideoPlayerView: UIView {
             // 多段视频：当前段播完且还有后续段 → 顺序衔接下一段（这是片中，不是片尾）
             if self.isMultiSegment, self.currentSegmentIndex + 1 < self.segments.count {
                 PlayerLogger.player.info("分段播完，衔接下一段: \(self.currentSegmentIndex + 1)/\(self.segments.count)")
-                self.advanceToSegment(self.currentSegmentIndex + 1, innerSeek: 0, autoplay: true)
+                // 结束通知可能排在用户暂停/租约转移之后；保留分段衔接但不复活已取消的起播意图。
+                self.advanceToSegment(self.currentSegmentIndex + 1, innerSeek: 0,
+                                      autoplay: self.shouldAutoPlay && !self.suppressAutoLoop)
                 return
             }
 
@@ -774,20 +814,9 @@ public final class VideoPlayerView: UIView {
             return false
         }
 
-        let now = ProcessInfo.processInfo.systemUptime
-
-        // 距上次错误超过冷却期，视为新一轮播放失败，重置重试计数。
-        // 旧逻辑在冷却期(5s)内直接 return false，与 1s/2s/4s 指数退避冲突：
-        // 第 2、3 次重试都落在 5s 冷却窗内被跳过，maxRetryCount=3 实际只会重试 1 次。
-        // 改为"冷却窗外重置计数"，让退避与最大次数都按预期生效。
-        if now - lastErrorTime > Self.retryCooldown {
-            retryCount = 0
-        }
-        lastErrorTime = now
-
+        // 预算由换源或成功 readyToPlay 重置；慢超时也消耗次数，不能每过 5 秒就无限重试。
         guard retryCount < Self.maxRetryCount else {
             PlayerLogger.player.error("已达最大重试次数(\(Self.maxRetryCount))，放弃")
-            retryCount = 0
             return false
         }
 
@@ -944,15 +973,11 @@ private extension VideoPlayerView {
         case .ready(let itemDuration):
             // fMP4 的 item.duration 可能为 nan/0/极短值，优先使用 API 提供的时长；
             // 多段视频的 item.duration 只是当前段长，durationRelay 必须是全片总长。
-            let resolvedDuration: TimeInterval
-            if isMultiSegment {
-                resolvedDuration = knownDuration
-            } else if itemDuration.isFinite, itemDuration > 1.0 {
-                resolvedDuration = itemDuration
-            } else if knownDuration > 0 {
-                resolvedDuration = knownDuration
-            } else {
-                resolvedDuration = itemDuration
+            let resolvedDuration = Self.resolvedPlaybackDuration(
+                itemDuration: itemDuration, knownDuration: knownDuration, isMultiSegment: isMultiSegment
+            )
+            if resolvedDuration == 0 {
+                PlayerLogger.player.notice("媒体时长尚不可用，展示未知时长并等待有效媒体信息: generation=\(generation)")
             }
             durationRelay.accept(resolvedDuration)
             loadingIndicator.stopAnimating()
@@ -1023,6 +1048,11 @@ private extension VideoPlayerView {
 
                 switch snapshot {
                 case .playing:
+                    // 同一 item 的 KVO 快照也会排队迟到；用户已 pause 后，不能再把 UI 改回播放中。
+                    guard self.shouldAutoPlay else {
+                        PlayerLogger.player.debug("丢弃与当前暂停意图冲突的 playing 快照: generation=\(generation)")
+                        return
+                    }
                     self.loadingIndicator.stopAnimating()
                     self.hidePoster() // 兜底：真正开始播放即隐藏封面海报
                     self.stateRelay.accept(.playing)
@@ -1072,8 +1102,17 @@ private extension VideoPlayerView {
                 }
                 // 多段视频：全局时间 = 当前段全局起点 + 段内时间
                 let current = self.currentSegmentStart + itemTime
-                // 优先使用 durationRelay（已包含 API 修正时长）
-                let duration = self.durationRelay.value
+                guard current.isFinite, current >= 0 else {
+                    PlayerLogger.player.debug("忽略无效媒体时间，等待下一次有效进度回调")
+                    return
+                }
+                // 某些媒体在 readyToPlay 时仍未知时长，后续才解析出有效值；持续复核，
+                // 不能因为首个快照是 NaN 就让时间/进度永久停在 0。
+                let duration = Self.resolvedPlaybackDuration(
+                    itemDuration: self.player?.currentItem?.duration.seconds ?? 0,
+                    knownDuration: self.knownDuration, isMultiSegment: self.isMultiSegment
+                )
+                if duration != self.durationRelay.value { self.durationRelay.accept(duration) }
                 guard duration.isFinite, duration > 0 else { return }
                 self.currentTimeRelay.accept(current)
                 self.progressRelay.accept(Float(current / duration))

@@ -48,6 +48,10 @@ public final class PlaybackProgressManager: @unchecked Sendable {
 
         // 只保存有效进度
         // progress > 0 && < 0.99 && currentTime > 5s && duration > 0
+        guard progress.isFinite, currentTime.isFinite, duration.isFinite else {
+            PlayerLogger.player.warning("播放进度包含非有限数值，拒绝覆盖已保存进度")
+            return
+        }
         guard progress > 0, progress < 0.99, currentTime > 5.0, duration > 0 else { return }
 
         PlayerLogger.player.debug("save \(videoId): time=\(currentTime, format: .fixed(precision: 1))s, progress=\(progress, format: .fixed(precision: 2))")
